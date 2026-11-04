@@ -53,6 +53,13 @@ schema:
   customProperties:
   - property: poc
     value:
+      "synthetic_row":
+        "contact_id": "CRM_{batch}_{row}"
+        "erp_customer_id": "C_{batch}_{row}"
+        "email": "customer_{batch}_{row}@example.test"
+        "marketing_consent": "true"
+        "acquisition_channel": "Paid Social"
+        "updated_at": "2026-10-01T11:00:00Z"
       demo_rows:
       - contact_id: CRM100
         erp_customer_id: C100

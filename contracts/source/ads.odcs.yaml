@@ -44,6 +44,11 @@ schema:
   customProperties:
   - property: poc
     value:
+      "synthetic_row":
+        "campaign_code": "CAM_{batch}_{row}"
+        "campaign_name": "Fall Photo Books 2026"
+        "platform": "Meta"
+        "updated_at": "2026-10-01T12:00:00Z"
       demo_rows:
       - campaign_code: META_FALL_2026
         campaign_name: Fall Photo Books 2026
@@ -87,6 +92,13 @@ schema:
   customProperties:
   - property: poc
     value:
+      "synthetic_row":
+        "spend_date": "2026-10-01"
+        "campaign_code": "CAM_{batch}_{row}"
+        "spend_amount": "20.00"
+        "clicks": "80"
+        "impressions": "4000"
+        "updated_at": "2026-10-01T12:00:00Z"
       demo_rows:
       - spend_date: '2026-10-01'
         campaign_code: META_FALL_2026

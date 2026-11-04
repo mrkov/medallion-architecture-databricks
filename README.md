@@ -67,6 +67,41 @@ In this POC, source arrivals are immutable CSV files, for example:
 /Volumes/main/bronze_ads/landing/ads_campaigns/new-campaigns.csv
 ```
 
+### Generate files locally
+
+Use a source ODCS contract to generate a CSV for each of its tables:
+
+```bash
+uv run python scripts/generate_data.py contracts/source/erp.odcs.yaml --rows 100 --batch trial1
+```
+
+This creates `generated/erp/erp_customers/TRIAL1.csv`, `generated/erp/erp_products/TRIAL1.csv`,
+`generated/erp/erp_orders/TRIAL1.csv` and `generated/erp/erp_order_lines/TRIAL1.csv`.
+`--rows` means rows **per table** and defaults to 10. Use `--table erp_orders` to generate only one table,
+or `--output /some/folder` to choose the output directory. No Databricks connection is needed.
+
+For matching CRM contacts and Ads campaigns, use the same batch and row count:
+
+```bash
+uv run python scripts/generate_data.py contracts/source/crm.odcs.yaml --rows 100 --batch trial1
+uv run python scripts/generate_data.py contracts/source/ads.odcs.yaml --rows 100 --batch trial1
+```
+
+Upload each CSV to the corresponding table folder, for example
+`generated/erp/erp_orders/TRIAL1.csv` → `/Volumes/main/bronze_erp/landing/erp_orders/TRIAL1.csv`.
+Upload all four ERP files before starting ERP ingestion. CRM and Ads can arrive later.
+The script only creates local files; it does not upload or run jobs.
+
+Each source object's ODCS `poc.synthetic_row` defines the generated values. `{batch}` and `{row}`
+are the only substitutions; columns and their order come from ODCS `properties`. Matching ID templates
+keep related rows linked across sources. Dates and other attributes are fixed examples, not random data;
+edit the templates to try other values. These templates are a POC extension, not a standard ODCS generation feature.
+They produce clean examples, separate from the optional demos' deliberately invalid records.
+
+Choose a new batch for another set of new entities. Omitting `--batch` generates a unique identifier,
+but separate invocations then won't share IDs. Existing local files are never overwritten. This generates
+new entities; it does not simulate updates or SCD2 changes to existing entities.
+
 After uploading files, run the corresponding job (or choose **Run now** in Jobs):
 
 ```bash

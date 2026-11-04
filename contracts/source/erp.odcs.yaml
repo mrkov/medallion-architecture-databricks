@@ -49,6 +49,12 @@ schema:
   customProperties:
   - property: poc
     value:
+      "synthetic_row":
+        "customer_id": "C_{batch}_{row}"
+        "customer_number": "CUST_{batch}_{row}"
+        "country_code": "CH"
+        "created_at": "2026-10-01T09:00:00Z"
+        "updated_at": "2026-10-01T09:00:00Z"
       demo_rows:
       - customer_id: C100
         customer_number: CUST-100
@@ -122,6 +128,12 @@ schema:
   customProperties:
   - property: poc
     value:
+      "synthetic_row":
+        "product_id": "P_{batch}_{row}"
+        "product_name": "Premium Photo Book"
+        "product_hierarchy": "PHOTOBOOK|PREMIUM|A4|LANDSCAPE"
+        "active_flag": "true"
+        "updated_at": "2026-10-01T09:00:00Z"
       demo_rows:
       - product_id: P100
         product_name: Premium Photo Book
@@ -185,6 +197,14 @@ schema:
   customProperties:
   - property: poc
     value:
+      "synthetic_row":
+        "order_id": "O_{batch}_{row}"
+        "customer_id": "C_{batch}_{row}"
+        "order_timestamp": "2026-10-01T10:00:00Z"
+        "order_status": "CONFIRMED"
+        "currency_code": "CHF"
+        "campaign_code": "CAM_{batch}_{row}"
+        "updated_at": "2026-10-01T10:00:00Z"
       demo_rows:
       - order_id: O100
         customer_id: C100
@@ -273,6 +293,13 @@ schema:
   customProperties:
   - property: poc
     value:
+      "synthetic_row":
+        "order_line_id": "OL_{batch}_{row}"
+        "order_id": "O_{batch}_{row}"
+        "product_id": "P_{batch}_{row}"
+        "quantity": "2"
+        "unit_price": "29.90"
+        "updated_at": "2026-10-01T10:00:00Z"
       demo_rows:
       - order_line_id: OL100
         order_id: O100
