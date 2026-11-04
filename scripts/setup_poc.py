@@ -43,6 +43,14 @@ class Databricks:
         return json.loads(result.stdout) if capture else None
 
 
+def listed_records(response, field):
+    """CLI list commands may flatten an API response into a JSON array."""
+    records = response.get(field, []) if isinstance(response, dict) else response
+    if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
+        raise ValueError(f"Unexpected CLI response for {field}; cannot safely determine whether runs are active")
+    return records
+
+
 def wait_until_idle(client, summary, timeout=1800):
     """Avoid initialization or removal of helper jobs while an existing run is active."""
     deadline = time.monotonic() + timeout
@@ -54,7 +62,7 @@ def wait_until_idle(client, summary, timeout=1800):
                 response = client.call(
                     "jobs", "list-runs", "--job-id", str(job["id"]), "--active-only", "--output", "json", capture=True
                 )
-                if response.get("runs"):
+                if listed_records(response, "runs"):
                     active.append(name)
         for name, pipeline in resources.get("pipelines", {}).items():
             if pipeline.get("id"):
@@ -68,7 +76,7 @@ def wait_until_idle(client, summary, timeout=1800):
                     "json",
                     capture=True,
                 )
-                updates = response.get("updates", [])
+                updates = listed_records(response, "updates")
                 if updates and updates[0].get("state") not in {"COMPLETED", "FAILED", "CANCELED"}:
                     active.append(name)
         if not active:

@@ -77,21 +77,31 @@ def test_upgrade_is_explicit_and_never_full_refreshes_sources(setup_module):
     assert "upgrade_poc" not in client.deployments[1]["resources"]["jobs"]
 
 
-def test_setup_waits_for_active_jobs_and_direct_pipeline_updates(setup_module, monkeypatch):
+@pytest.mark.parametrize("job_array", [False, True])
+@pytest.mark.parametrize("pipeline_array", [False, True])
+def test_setup_waits_for_active_jobs_and_direct_pipeline_updates(setup_module, monkeypatch, job_array, pipeline_array):
     class ActiveClient:
         rounds = 0
 
         def call(self, *command, capture=False):
             if command[0] == "jobs":
-                return {"runs": [{"run_id": 10}]} if self.rounds == 0 else {"runs": []}
+                runs = [{"run_id": 10}] if self.rounds == 0 else []
+                return runs if job_array else {"runs": runs}
             self.rounds += 1
-            return {"updates": [{"state": "RUNNING" if self.rounds == 1 else "COMPLETED"}]}
+            updates = [{"state": "RUNNING" if self.rounds == 1 else "COMPLETED"}]
+            return updates if pipeline_array else {"updates": updates}
 
     sleeps = []
     monkeypatch.setattr(setup_module.time, "sleep", sleeps.append)
     summary = {"resources": {"jobs": {"ingest_erp": {"id": "1"}}, "pipelines": {"erp": {"id": "2"}}}}
     setup_module.wait_until_idle(ActiveClient(), summary)
     assert sleeps == [15]
+
+
+@pytest.mark.parametrize("response", [None, "invalid", {"runs": None}, ["invalid"]])
+def test_invalid_list_responses_fail_instead_of_treating_runs_as_idle(setup_module, response):
+    with pytest.raises(ValueError, match="cannot safely determine"):
+        setup_module.listed_records(response, "runs")
 
 
 def test_cli_arguments_use_the_same_profile_target_and_catalog(setup_module, monkeypatch):
