@@ -32,89 +32,77 @@ schema:
     primaryKey: true
     primaryKeyPosition: 1
     physicalType: DATE
-    transformLogic: coalesce(revenue.activity_date, spend.spend_date)
-    transformSourceObjects:
-    - gold.fact_attributed_sales
-    - gold.fact_ad_spend_daily
   - name: campaign_code
     logicalType: string
     required: true
     primaryKey: true
     primaryKeyPosition: 2
     physicalType: STRING
-    transformLogic: coalesce(revenue.campaign_code, spend.campaign_code)
-    transformSourceObjects:
-    - gold.fact_attributed_sales
-    - gold.fact_ad_spend_daily
   - name: attributed_revenue
     logicalType: number
     required: true
     semanticType: measure
     physicalType: DECIMAL(18,2)
-    transformLogic: coalesce(revenue.attributed_revenue, 0)
-    transformSourceObjects:
-    - gold.fact_attributed_sales
-    - gold.fact_ad_spend_daily
   - name: incomplete_revenue
     logicalType: number
     required: true
     semanticType: measure
     physicalType: DECIMAL(18,2)
-    transformLogic: coalesce(revenue.incomplete_revenue, 0)
-    transformSourceObjects:
-    - gold.fact_attributed_sales
-    - gold.fact_ad_spend_daily
   - name: spend_amount
     logicalType: number
     required: true
     semanticType: measure
     physicalType: DECIMAL(18,2)
-    transformLogic: coalesce(spend.spend_amount, 0)
-    transformSourceObjects:
-    - gold.fact_attributed_sales
-    - gold.fact_ad_spend_daily
   - name: clicks
     logicalType: integer
     required: true
     semanticType: measure
     physicalType: BIGINT
-    transformLogic: coalesce(spend.clicks, 0)
-    transformSourceObjects:
-    - gold.fact_attributed_sales
-    - gold.fact_ad_spend_daily
   - name: impressions
     logicalType: integer
     required: true
     semanticType: measure
     physicalType: BIGINT
-    transformLogic: coalesce(spend.impressions, 0)
-    transformSourceObjects:
-    - gold.fact_attributed_sales
-    - gold.fact_ad_spend_daily
   - name: return_on_ad_spend
     logicalType: number
     required: false
     semanticType: measure
     physicalType: DECIMAL(18,4)
-    transformLogic: CASE WHEN spend.spend_amount > 0 THEN coalesce(revenue.attributed_revenue, 0) / spend.spend_amount
-      END
-    transformSourceObjects:
-    - gold.fact_attributed_sales
-    - gold.fact_ad_spend_daily
   customProperties:
   - property: poc
     value:
       inputs:
         revenue: gold.fact_attributed_sales
         spend: gold.fact_ad_spend_daily
-      from_sql: |-
-        (SELECT order_date AS activity_date, campaign_code,
-          sum(CASE WHEN completeness_status = 'COMPLETE' THEN line_amount ELSE 0 END) AS attributed_revenue,
-          sum(CASE WHEN completeness_status <> 'COMPLETE' THEN line_amount ELSE 0 END) AS incomplete_revenue
-        FROM {{ revenue }} WHERE campaign_code IS NOT NULL
-        GROUP BY order_date, campaign_code) AS revenue
+      query: |
+        SELECT
+          COALESCE(revenue.activity_date, spend.spend_date) AS activity_date,
+          COALESCE(revenue.campaign_code, spend.campaign_code) AS campaign_code,
+          COALESCE(revenue.attributed_revenue, 0) AS attributed_revenue,
+          COALESCE(revenue.incomplete_revenue, 0) AS incomplete_revenue,
+          COALESCE(spend.spend_amount, 0) AS spend_amount,
+          COALESCE(spend.clicks, 0) AS clicks,
+          COALESCE(spend.impressions, 0) AS impressions,
+          CASE
+            WHEN spend.spend_amount > 0
+            THEN COALESCE(revenue.attributed_revenue, 0) / spend.spend_amount
+          END AS return_on_ad_spend
+        FROM (
+          SELECT
+            order_date AS activity_date,
+            campaign_code,
+            SUM(CASE WHEN completeness_status = 'COMPLETE' THEN line_amount ELSE 0 END) AS attributed_revenue,
+            SUM(CASE WHEN completeness_status <> 'COMPLETE' THEN line_amount ELSE 0 END) AS incomplete_revenue
+          FROM {{ revenue }}
+          WHERE
+            NOT campaign_code IS NULL
+          GROUP BY
+            order_date,
+            campaign_code
+        ) AS revenue
         FULL OUTER JOIN {{ spend }} AS spend
-        ON revenue.activity_date = spend.spend_date AND revenue.campaign_code = spend.campaign_code
+          ON revenue.activity_date = spend.spend_date
+          AND revenue.campaign_code = spend.campaign_code
 - name: dim_campaign
   physicalName: <catalog>.platinum_marketing.dim_campaign
   physicalType: view
@@ -128,34 +116,28 @@ schema:
     primaryKey: true
     primaryKeyPosition: 1
     physicalType: BINARY
-    transformLogic: src.campaign_key
-    transformSourceObjects:
-    - gold.dim_campaign
   - name: campaign_code
     logicalType: string
     required: false
     unique: true
     physicalType: STRING
-    transformLogic: src.campaign_code
-    transformSourceObjects:
-    - gold.dim_campaign
   - name: campaign_name
     logicalType: string
     required: true
     physicalType: STRING
-    transformLogic: src.campaign_name
-    transformSourceObjects:
-    - gold.dim_campaign
   - name: platform
     logicalType: string
     required: true
     physicalType: STRING
-    transformLogic: src.platform
-    transformSourceObjects:
-    - gold.dim_campaign
   customProperties:
   - property: poc
     value:
       inputs:
         src: gold.dim_campaign
-      from_sql: '{{ src }} AS src'
+      query: |
+        SELECT
+          src.campaign_key AS campaign_key,
+          src.campaign_code AS campaign_code,
+          src.campaign_name AS campaign_name,
+          src.platform AS platform
+        FROM {{ src }} AS src

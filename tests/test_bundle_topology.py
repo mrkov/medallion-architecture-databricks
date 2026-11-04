@@ -8,6 +8,32 @@ from medallion_poc.contracts import load_yaml
 from medallion_poc.execution import physical_name, settings
 
 
+def test_default_deployment_has_only_operations_and_one_setup_job(repository_root, contracts):
+    generate = runpy.run_path(str(repository_root / "scripts/generate_bundle_resources.py"))["resources"]
+    normal = generate(contracts)["resources"]
+    assert set(normal["jobs"]) == {
+        "ingest_erp",
+        "ingest_crm",
+        "ingest_ads",
+        "refresh_gold",
+        "refresh_platinum_marketing",
+        "setup_poc",
+    }
+    optional = generate(contracts, demos=True, maintenance=True)["resources"]
+    assert optional["pipelines"] == normal["pipelines"]
+    assert all(j["tags"]["poc_role"] == "operations" for k, j in normal["jobs"].items() if k != "setup_poc")
+    assert optional["jobs"]["key_handling_demo"]["tags"]["poc_role"] == "demo"
+
+
+def test_bootstrap_pauses_schedules_without_mutating_contract_policy(repository_root, contracts):
+    generate = runpy.run_path(str(repository_root / "scripts/generate_bundle_resources.py"))["resources"]
+    schedule = {"quartz_cron_expression": "0 0 2 * * ?", "timezone_id": "Europe/Belgrade", "pause_status": "UNPAUSED"}
+    contracts.orchestration["source_schedules"] = {"erp": schedule}
+    bootstrap = generate(contracts, bootstrap=True)["resources"]
+    assert bootstrap["jobs"]["ingest_erp"]["schedule"]["pause_status"] == "PAUSED"
+    assert generate(contracts)["resources"]["jobs"]["ingest_erp"]["schedule"]["pause_status"] == "UNPAUSED"
+
+
 def test_source_jobs_end_at_silver_and_gold_has_table_change_trigger(repository_root, contracts):
     resource = load_yaml(repository_root / "resources/medallion_poc.yml")["resources"]
     assert set(resource["pipelines"]) == {
@@ -43,8 +69,9 @@ def test_source_jobs_end_at_silver_and_gold_has_table_change_trigger(repository_
 
 
 @pytest.mark.parametrize("job", ["medallion_poc_demo", "scd2_demo", "key_handling_demo"])
-def test_demo_only_ingests_sources_and_observes_results(repository_root, job):
-    resource = load_yaml(repository_root / "resources/medallion_poc.yml")["resources"]
+def test_demo_only_ingests_sources_and_observes_results(repository_root, contracts, job):
+    generate = runpy.run_path(str(repository_root / "scripts/generate_bundle_resources.py"))["resources"]
+    resource = generate(contracts, demos=True, maintenance=True)["resources"]
     demo = resource["jobs"][job]
     for task in demo["tasks"]:
         assert "pipeline_task" not in task
@@ -105,7 +132,7 @@ def test_receipts_follow_success_and_platinum_watches_only_gold(repository_root)
 def test_daily_policy_gates_the_domain_and_preserves_resource_identity(repository_root, contracts):
     generate = runpy.run_path(str(repository_root / "scripts/generate_bundle_resources.py"))["resources"]
     contracts.orchestration["gold_domains"]["commerce"]["refresh"] = "daily"
-    resources = generate(contracts)["resources"]
+    resources = generate(contracts, demos=True)["resources"]
     job = resources["jobs"]["refresh_gold"]
     assert "trigger" not in job
     tasks = {t["task_key"]: t for t in job["tasks"]}

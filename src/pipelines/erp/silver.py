@@ -1,4 +1,8 @@
-"""Register datasets from deployed ODCS contracts."""
+"""ERP: read Bronze, clean/cast fields, quarantine invalid rows, deduplicate.
+
+Read the actual expressions in contracts/silver/erp.odcs.yaml:
+transformLogic defines each field; primaryKey/order_by define the latest valid row.
+"""
 # ruff: noqa: E402
 
 from __future__ import annotations

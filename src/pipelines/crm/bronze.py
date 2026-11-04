@@ -1,4 +1,8 @@
-"""Register datasets from deployed ODCS contracts."""
+"""CRM: append arriving CSV files to Bronze, preserving raw strings.
+
+Columns and file interfaces: contracts/source/crm.odcs.yaml.
+The shared reader uses Auto Loader and adds ingestion timestamp/file metadata.
+"""
 # ruff: noqa: E402
 
 from __future__ import annotations

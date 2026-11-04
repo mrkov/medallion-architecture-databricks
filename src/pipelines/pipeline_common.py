@@ -84,7 +84,11 @@ def register_silver(system):
             return accepted_silver(evaluate_silver(spark, definition, sql_name), definition)
 
         dataset = dp.expect_all_or_fail(rules(obj))(dataset)
-        dp.materialized_view(name=physical_name(obj, CATALOG), table_properties={"layer": "silver"})(dataset)
+        dp.materialized_view(
+            name=physical_name(obj, CATALOG),
+            comment=f"{obj['dataGranularityDescription']} Cleaning rules: {obj['contract_file']} / {obj['name']}.",
+            table_properties={"layer": "silver"},
+        )(dataset)
 
     def quarantine():
         frames = []
@@ -128,6 +132,7 @@ def register_materializations(layer, domain):
         dataset = dp.expect_all_or_fail(rules(obj))(dataset)
         dp.materialized_view(
             name=physical_name(obj, CATALOG),
+            comment=f"{obj['dataGranularityDescription']} SQL: {obj['contract_file']} / {obj['name']} / poc.query.",
             schema=schema_ddl(obj, spark.conf.get("poc.informational_keys", "true").lower() == "true"),
             table_properties={"layer": layer, "contract_version": obj["contract_version"]},
         )(dataset)

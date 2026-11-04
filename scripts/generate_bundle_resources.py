@@ -18,7 +18,7 @@ def bundle_name(obj):
     return obj["physicalName"].replace("<catalog>", "${var.catalog}")
 
 
-def resources(contracts, bootstrap=False):
+def resources(contracts, bootstrap=False, demos=False, maintenance=False):
     systems = sorted({source.source_system for source in contracts.sources.values()})
     domains = contracts.orchestration["gold_domains"]
     departments = contracts.orchestration["departments"]
@@ -114,7 +114,7 @@ def resources(contracts, bootstrap=False):
             "tasks": [started, ingestion, success, failure],
         }
         if schedule := contracts.orchestration.get("source_schedules", {}).get(system):
-            jobs[f"ingest_{system}"]["schedule"] = schedule
+            jobs[f"ingest_{system}"]["schedule"] = copy.deepcopy(schedule)
 
     gold_init = []
     for domain, config in domains.items():
@@ -155,37 +155,38 @@ def resources(contracts, bootstrap=False):
             tasks[0]["depends_on"] = [{"task_key": "all_sources_ready", "outcome": "true"}]
             resource["tasks"] = [gate, condition, *tasks]
             if config.get("schedule"):
-                resource["schedule"] = config["schedule"]
+                resource["schedule"] = copy.deepcopy(config["schedule"])
         if config.get("failure_emails"):
             resource["email_notifications"] = {"on_failure": config["failure_emails"]}
         jobs[job] = resource
-        daily_gate = notebook(
-            "require_completion",
-            "load_control",
-            action="require_ready",
-            domain=domain,
-            receipt_business_date="{{job.parameters.business_date}}",
-            load_group="{{job.parameters.load_group}}",
-        )
-        jobs["refresh_gold_daily_" + domain] = {
-            "name": "[${bundle.target}] " + domain + " daily completion gate",
-            **serialized,
-            "parameters": load_params,
-            "tasks": [
-                daily_gate,
-                after(
-                    run_job(
-                        "refresh",
-                        job,
-                        business_date="{{tasks.require_completion.values.business_date}}",
-                        load_group="{{job.parameters.load_group}}",
+        if demos:
+            daily_gate = notebook(
+                "require_completion",
+                "load_control",
+                action="require_ready",
+                domain=domain,
+                receipt_business_date="{{job.parameters.business_date}}",
+                load_group="{{job.parameters.load_group}}",
+            )
+            jobs["refresh_gold_daily_" + domain] = {
+                "name": "[${bundle.target}] " + domain + " daily completion gate",
+                **serialized,
+                "parameters": load_params,
+                "tasks": [
+                    daily_gate,
+                    after(
+                        run_job(
+                            "refresh",
+                            job,
+                            business_date="{{tasks.require_completion.values.business_date}}",
+                            load_group="{{job.parameters.load_group}}",
+                        ),
+                        "require_completion",
                     ),
-                    "require_completion",
-                ),
-            ],
-        }
-        if config.get("failure_emails"):
-            jobs["refresh_gold_daily_" + domain]["email_notifications"] = {"on_failure": config["failure_emails"]}
+                ],
+            }
+            if config.get("failure_emails"):
+                jobs["refresh_gold_daily_" + domain]["email_notifications"] = {"on_failure": config["failure_emails"]}
         gold_init.append(
             after(
                 pipeline_task("initialize_gold" if len(domains) == 1 else "initialize_gold_" + domain, key),
@@ -197,10 +198,11 @@ def resources(contracts, bootstrap=False):
     for department in departments:
         objects = selected("platinum", department)
         materialized = [o for o in objects if o["physicalType"] == "materialized view"]
-        jobs["publish_platinum_" + department] = {
-            "name": "[${bundle.target}] Publish " + department + " views",
-            "tasks": [notebook("publish_views", "publish_views", department=department)],
-        }
+        if maintenance:
+            jobs["publish_platinum_" + department] = {
+                "name": "[${bundle.target}] Publish " + department + " views",
+                "tasks": [notebook("publish_views", "publish_views", department=department)],
+            }
         if materialized:
             key = "platinum_" + department + "_pipeline"
             add_pipeline(
@@ -220,7 +222,8 @@ def resources(contracts, bootstrap=False):
                 after(pipeline_task("initialize_platinum_" + department, key), *[t["task_key"] for t in gold_init])
             )
     publish = [notebook("publish_" + d, "publish_views", department=d) for d in departments]
-    jobs["publish_platinum_views"] = {"name": "[${bundle.target}] Publish all Platinum views", "tasks": publish}
+    if maintenance:
+        jobs["publish_platinum_views"] = {"name": "[${bundle.target}] Publish all Platinum views", "tasks": publish}
     jobs["setup_poc"] = {
         "name": "[${bundle.target}] Initialize contracts, layers and operational receipts",
         **serialized,
@@ -232,100 +235,142 @@ def resources(contracts, bootstrap=False):
             *[after(t, *[x["task_key"] for x in [*gold_init, *platinum_init]]) for t in publish],
         ],
     }
-    # The key representation changes from STRING to BINARY. Only derived pipelines
-    # are rebuilt during an explicit upgrade; source/Bronze checkpoints are retained.
-    upgrade = copy.deepcopy(jobs["setup_poc"])
-    upgrade["name"] = "[${bundle.target}] Upgrade derived schemas while retaining Bronze history"
-    derived = {config["pipeline_key"] for config in domains.values()} | {
-        key for key in pipelines if key.startswith("platinum_")
-    }
-    for task in upgrade["tasks"]:
-        if "pipeline_task" in task and any(
-            task["pipeline_task"]["pipeline_id"] == "${resources.pipelines." + key + ".id}" for key in derived
-        ):
-            task["pipeline_task"]["full_refresh"] = True
-    jobs["upgrade_poc"] = upgrade
+    if maintenance:
+        # The key representation changes from STRING to BINARY. Only derived pipelines
+        # are rebuilt during an explicit upgrade; source/Bronze checkpoints are retained.
+        upgrade = copy.deepcopy(jobs["setup_poc"])
+        upgrade["name"] = "[${bundle.target}] Upgrade derived schemas while retaining Bronze history"
+        derived = {config["pipeline_key"] for config in domains.values()} | {
+            key for key in pipelines if key.startswith("platinum_")
+        }
+        for task in upgrade["tasks"]:
+            if "pipeline_task" in task and any(
+                task["pipeline_task"]["pipeline_id"] == "${resources.pipelines." + key + ".id}" for key in derived
+            ):
+                task["pipeline_task"]["full_refresh"] = True
+        jobs["upgrade_poc"] = upgrade
 
-    for scenario_name, job_name, title in [
-        ("scenario", "medallion_poc_demo", "Observe automatic enrichment"),
-        ("scd2", "scd2_demo", "Observe SCD2 history"),
-        ("keys", "key_handling_demo", "Observe unknown and late dimensions"),
-    ]:
-        scenario = yaml.safe_load((ROOT / f"demo/{scenario_name}.yaml").read_text())
-        tasks, previous = [], None
-        for stage, definition in scenario["stages"].items():
-            params = {"stage": stage, "scenario": scenario_name}
-            seed = notebook("seed_" + stage, "demo_arrivals", action="seed", **params)
-            tasks.append(after(seed, previous) if previous else seed)
-            tasks.append(after(run_job("ingest_" + stage, "ingest_" + definition["source"]), "seed_" + stage))
+    if demos:
+        for scenario_name, job_name, title in [
+            ("scenario", "medallion_poc_demo", "Observe automatic enrichment"),
+            ("scd2", "scd2_demo", "Observe SCD2 history"),
+            ("keys", "key_handling_demo", "Observe unknown and late dimensions"),
+        ]:
+            scenario = yaml.safe_load((ROOT / f"demo/{scenario_name}.yaml").read_text())
+            tasks, previous = [], None
+            for stage, definition in scenario["stages"].items():
+                params = {"stage": stage, "scenario": scenario_name}
+                seed = notebook("seed_" + stage, "demo_arrivals", action="seed", **params)
+                tasks.append(after(seed, previous) if previous else seed)
+                tasks.append(after(run_job("ingest_" + stage, "ingest_" + definition["source"]), "seed_" + stage))
+                tasks.append(
+                    after(notebook("observe_" + stage, "demo_arrivals", action="wait", **params), "ingest_" + stage)
+                )
+                previous = "observe_" + stage
+            jobs[job_name] = {"name": "[${bundle.target}] " + title, **serialized, "tasks": tasks}
+
+        demo = contracts.orchestration["daily_demo"]
+        group = "daily_demo_{{job.run_id}}"
+        demo_params = {"domain": demo["domain"], "receipt_business_date": demo["business_date"], "load_group": group}
+        required = domains[demo["domain"]]["required_sources"]
+        tasks = [notebook("observe_blocked", "load_control", action="gate", expected_ready="false", **demo_params)]
+        for source in required[:-1]:
             tasks.append(
-                after(notebook("observe_" + stage, "demo_arrivals", action="wait", **params), "ingest_" + stage)
+                after(
+                    run_job(
+                        "load_" + source, "ingest_" + source, business_date=demo["business_date"], load_group=group
+                    ),
+                    "observe_blocked",
+                )
             )
-            previous = "observe_" + stage
-        jobs[job_name] = {"name": "[${bundle.target}] " + title, **serialized, "tasks": tasks}
-
-    demo = contracts.orchestration["daily_demo"]
-    group = "daily_demo_{{job.run_id}}"
-    demo_params = {"domain": demo["domain"], "receipt_business_date": demo["business_date"], "load_group": group}
-    required = domains[demo["domain"]]["required_sources"]
-    tasks = [notebook("observe_blocked", "load_control", action="gate", expected_ready="false", **demo_params)]
-    for source in required[:-1]:
         tasks.append(
             after(
-                run_job("load_" + source, "ingest_" + source, business_date=demo["business_date"], load_group=group),
-                "observe_blocked",
+                notebook("observe_late_source", "load_control", action="gate", expected_ready="false", **demo_params),
+                *["load_" + s for s in required[:-1]],
             )
         )
-    tasks.append(
-        after(
-            notebook("observe_late_source", "load_control", action="gate", expected_ready="false", **demo_params),
-            *["load_" + s for s in required[:-1]],
+        tasks.append(
+            after(
+                run_job(
+                    "load_" + required[-1],
+                    "ingest_" + required[-1],
+                    business_date=demo["business_date"],
+                    load_group=group,
+                ),
+                "observe_late_source",
+            )
         )
-    )
-    tasks.append(
-        after(
-            run_job(
-                "load_" + required[-1], "ingest_" + required[-1], business_date=demo["business_date"], load_group=group
-            ),
-            "observe_late_source",
+        tasks.append(
+            after(
+                run_job(
+                    "gated_gold",
+                    "refresh_gold_daily_" + demo["domain"],
+                    business_date=demo["business_date"],
+                    load_group=group,
+                ),
+                "load_" + required[-1],
+            )
         )
-    )
-    tasks.append(
-        after(
-            run_job(
-                "gated_gold",
-                "refresh_gold_daily_" + demo["domain"],
-                business_date=demo["business_date"],
-                load_group=group,
-            ),
-            "load_" + required[-1],
+        jobs["daily_gate_demo"] = {
+            "name": "[${bundle.target}] Daily completion including zero-new-data loads",
+            **serialized,
+            "tasks": tasks,
+        }
+    operational = {"ingest_" + system for system in systems}
+    operational.update(config["job_key"] for config in domains.values())
+    operational.update(key for key in jobs if key.startswith("refresh_platinum_"))
+    demo_jobs = {"medallion_poc_demo", "scd2_demo", "key_handling_demo", "daily_gate_demo"}
+    demo_jobs.update("refresh_gold_daily_" + domain for domain in domains)
+    for key in list(jobs):
+        role = (
+            "operations"
+            if key in operational
+            else "setup"
+            if key == "setup_poc"
+            else "demo"
+            if key in demo_jobs
+            else "maintenance"
         )
-    )
-    jobs["daily_gate_demo"] = {
-        "name": "[${bundle.target}] Daily completion including zero-new-data loads",
-        **serialized,
-        "tasks": tasks,
-    }
+        jobs[key]["tags"] = {"poc_role": role}
+        if role != "operations":
+            jobs[key]["name"] = jobs[key]["name"].replace(
+                "[${bundle.target}] ", "[${bundle.target}] [" + role.upper() + "] "
+            )
     if bootstrap:
         for job in jobs.values():
             job.pop("trigger", None)
+            if "schedule" in job:
+                job["schedule"]["pause_status"] = "PAUSED"
     return {"resources": {"pipelines": pipelines, "jobs": jobs}}
+
+
+def write_resources(contracts, *, bootstrap=False, demos=False, maintenance=False, check=False):
+    data = resources(contracts, bootstrap=bootstrap, demos=demos, maintenance=maintenance)
+    text = "# Generated from ODCS by scripts/generate_bundle_resources.py; do not hand-edit.\n"
+    text += yaml.safe_dump(data, sort_keys=False, width=110)
+    path = ROOT / "resources/medallion_poc.yml"
+    if check:
+        if path.read_text() != text:
+            raise SystemExit("Bundle resources differ from ODCS. Run scripts/generate_bundle_resources.py")
+    else:
+        path.write_text(text)
+    return data
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--bootstrap", action="store_true", help="Omit table watchers for the first deployment")
+    parser.add_argument("--demos", action="store_true", help="Include optional demonstration jobs")
+    parser.add_argument("--maintenance", action="store_true", help="Include legacy upgrade/publication helpers")
     args = parser.parse_args()
-    data = resources(load_contract_catalog(ROOT / "contracts"), bootstrap=args.bootstrap)
-    text = "# Generated from ODCS by scripts/generate_bundle_resources.py; do not hand-edit.\n"
-    text += yaml.safe_dump(data, sort_keys=False, width=110)
-    path = ROOT / "resources/medallion_poc.yml"
-    if args.check:
-        if path.read_text() != text:
-            raise SystemExit("Bundle resources differ from ODCS. Run scripts/generate_bundle_resources.py")
-    else:
-        path.write_text(text)
+    write_resources(
+        load_contract_catalog(ROOT / "contracts"),
+        bootstrap=args.bootstrap,
+        demos=args.demos,
+        maintenance=args.maintenance,
+        check=args.check,
+    )
 
 
 if __name__ == "__main__":

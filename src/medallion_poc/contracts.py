@@ -129,6 +129,7 @@ def load_contract_catalog(root: Path) -> ContractCatalog:
                     "contract_id": contract["id"],
                     "contract_version": contract["version"],
                     "domain": contract["domain"],
+                    "contract_file": f"contracts/{layer}/{path.name}",
                 }
     from medallion_poc.keys import validate_definitions
 

@@ -63,8 +63,19 @@ def projection(obj: dict, tolerant: bool = False) -> str:
 def render_query(obj: dict, resolve_name: Callable[[str], str], tolerant: bool = False, raw: bool = False) -> str:
     config = settings(obj)
     payload = ", to_json(struct(src.*), map('ignoreNullFields', 'false')) AS _raw_payload" if raw else ""
-    sql = f"SELECT {projection(obj, tolerant)}{payload} FROM {config['from_sql']}"
-    sql = TOKEN.sub(lambda m: resolve_name(config["inputs"][m[1]]), sql)
+    if "query" in config:
+        # The complete business query is visible in ODCS. Types and output order
+        # still come from its property definitions, with no duplicate Python schema.
+        query = TOKEN.sub(lambda m: resolve_name(config["inputs"][m[1]]), config["query"])
+        query = expand_keys(query, obj.get("key_definitions", {}))
+        columns = ",\n".join(
+            f"CAST(_contract.{quote(p['name'])} AS {p['physicalType']}) AS {quote(p['name'])}"
+            for p in obj["properties"]
+        )
+        sql = f"SELECT {columns} FROM ({query}) AS _contract"
+    else:
+        sql = f"SELECT {projection(obj, tolerant)}{payload} FROM {config['from_sql']}"
+        sql = TOKEN.sub(lambda m: resolve_name(config["inputs"][m[1]]), sql)
     if member := config.get("unknown_member"):
         expressions = [
             f"CAST(({expand_keys(member[p['name']], obj.get('key_definitions', {}))}) AS {p['physicalType']})"
@@ -160,6 +171,7 @@ def validate_catalog(catalog) -> None:
         unknown = set(config) - {
             "inputs",
             "from_sql",
+            "query",
             "order_by",
             "row_checks",
             "history",
@@ -186,10 +198,25 @@ def validate_catalog(catalog) -> None:
                 or not set(check["identity"]) <= set(columns)
             ):
                 raise ValueError(f"{reference}: invalid key collision check")
-        for prop in obj["properties"]:
-            if not prop.get("transformLogic"):
-                raise ValueError(f"Missing transformLogic: {reference}.{prop['name']}")
-            expression = sqlglot.parse_one(prop["transformLogic"], read="databricks")
+        if layer in {"gold", "platinum"}:
+            if not config.get("query") or "from_sql" in config:
+                raise ValueError(f"{reference}: declare one complete SQL query in poc.query")
+            authored = TOKEN.sub(lambda m: "input_" + m[1], config["query"])
+            statements = sqlglot.parse(authored, read="databricks")
+            if len(statements) != 1 or not isinstance(statements[0], exp.Select):
+                raise ValueError(f"{reference}: query must be one SELECT with explicit aliases")
+            expressions = statements[0].expressions
+            if [e.alias for e in expressions] != columns:
+                raise ValueError(f"{reference}: query aliases must match the contracted columns in order")
+            if any(p.get("transformLogic") for p in obj["properties"]):
+                raise ValueError(f"{reference}: query is authoritative; remove per-column transformLogic")
+        else:
+            if "query" in config:
+                raise ValueError(f"{reference}: Silver uses per-column transformLogic")
+            if any(not p.get("transformLogic") for p in obj["properties"]):
+                raise ValueError(f"Missing transformLogic: {reference}")
+            expressions = [sqlglot.parse_one(p["transformLogic"], read="databricks") for p in obj["properties"]]
+        for prop, expression in zip(obj["properties"], expressions, strict=True):
             for node in expression.find_all(exp.Anonymous):
                 if node.name.lower() == "poc_key":
                     definition = obj["key_definitions"][node.expressions[0].this]
@@ -198,7 +225,8 @@ def validate_catalog(catalog) -> None:
                         raise ValueError(f"{reference}.{prop['name']}: shared key requires {key_type}")
             if not set(prop.get("transformSourceObjects", [])) <= set(config["inputs"].values()):
                 raise ValueError(f"{reference}: property lineage must refer to declared inputs")
-        tokens = set(TOKEN.findall(f"SELECT {projection(obj)} FROM {config['from_sql']}"))
+        authored = config.get("query") or f"SELECT {projection(obj)} FROM {config['from_sql']}"
+        tokens = set(TOKEN.findall(authored))
         if tokens != set(config["inputs"]):
             raise ValueError(f"{reference}: input aliases and SQL placeholders disagree")
         query = render_query(obj, lambda ref: "input_" + ref.replace(".", "_"))

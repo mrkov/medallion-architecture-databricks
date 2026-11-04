@@ -1,213 +1,80 @@
-# Four-layer Databricks POC driven by ODCS
+# Four layers, three independent sources
 
-An Ifolor-style ERP, CRM and advertising example using Unity Catalog, Lakeflow Declarative Pipelines,
-Lakeflow Jobs and ODCS v3.2.0. Source jobs run independently and finish at Silver. A **table-update trigger**
-observes Silver changes and starts Gold. Platinum contains ordinary views over Gold and materialized
-aggregates refreshed by their own Gold table-update triggers. A separate demo shows a daily completion gate.
-
-**Upgrading an existing deployment?** Follow [the upgrade and guide-alignment walkthrough](docs/guide-alignment.md).
-This revision changes key types and rebuilds derived outputs while retaining Bronze history.
+This POC shows one idea: **ERP, CRM and advertising data arrive independently; Gold refreshes when its
+Silver inputs change, and Platinum serves the results.** ODCS contracts define the data and transformations.
 
 ```mermaid
 flowchart LR
-  ERP[ERP job] --> BE[bronze_erp] --> SE[silver_erp]
-  CRM[CRM job] --> BC[bronze_crm] --> SC[silver_crm]
-  Ads[Ads job] --> BA[bronze_ads] --> SA[silver_ads]
-  SE --> Trigger[Silver table-update trigger]
-  SC --> Trigger
-  SA --> Trigger
-  Trigger --> Gold[Gold pipeline: gold_common]
-  Gold --> Sales[platinum_sales views]
-  Gold --> Marketing[platinum_marketing views and materialized aggregates]
+  ERP[ERP job: Bronze → Silver] --> G[Gold refresh job: facts and dimensions]
+  CRM[CRM job: Bronze → Silver] --> G
+  ADS[Ads job: Bronze → Silver] --> G
+  G --> V[Platinum ordinary views]
+  G --> M[Marketing refresh job: materialized aggregate]
 ```
 
-## Schemas and ownership
+Arrows between jobs represent table-update triggers. Ordinary views read Gold when queried.
+A **pipeline** defines and owns datasets. A **job** starts a pipeline and records its run/completion.
 
-| Schema | Contents | Owner |
+## Set up with one command
+
+Prerequisites: `uv`, the Databricks CLI, an authenticated `medallion-poc` profile, a Unity Catalog catalog
+and permission to create schemas, volumes, jobs and serverless pipelines. If authentication has expired,
+run `databricks auth login --host <your-workspace-url> --profile medallion-poc` first.
+
+From this checkout:
+
+```bash
+uv run python scripts/setup_poc.py --profile medallion-poc --catalog main
+```
+
+The command checks authentication and existing runs, deploys without table watchers, initializes
+Bronze → Silver → Gold → Platinum, then enables automatic refresh. It pauses configured schedules during
+initialization and restores them afterwards. Stop manually launching other runs while setup is in progress.
+If initialization fails, it stops with watchers removed: fix the reported task error and rerun the same command.
+You no longer need to generate bootstrap YAML, deploy twice and enable triggers yourself.
+
+The same command works for a fresh catalog and an existing deployment of the current POC. It keeps the
+bundle name `medallion-architecture-poc-v2`, the five pipeline resource keys, table names and source checkpoints.
+Use your original deployment user, target and catalog. Normal setup never requests a full refresh.
+A default deployment removes the old optional demo/maintenance **job definitions**, while retaining all five
+pipelines and their data. To retain the demo jobs, add `--demos`.
+
+Only when upgrading an older deployment with STRING hash keys to this project's BINARY keys, add `--upgrade`.
+That explicitly rebuilds derived Gold/Platinum outputs; it never full-refreshes a source pipeline.
+
+## What you run normally
+
+The default deployment has **five operational jobs and one `[SETUP]` job**. Filter Jobs by tag
+`poc_role=operations` to show only the normal workflow. All five pipelines use triggered serverless execution.
+
+| Job key | What it does | When it runs |
 |---|---|---|
-| `bronze_erp`, `bronze_crm`, `bronze_ads` | Append-only streaming tables, all payload columns strings; a `landing` volume in each schema | Respective source pipeline |
-| `silver_erp`, `silver_crm`, `silver_ads` | Typed, deduplicated materialized views, ERP customer change history and `contract_quarantine` | Respective source pipeline |
-| `gold_common` | Persisted facts/dimensions and `data_readiness`, implemented as Lakeflow materialized views | Gold pipeline |
-| `platinum_sales` | Ordinary views: `fact_sales`, `sales_detail`, `dim_customer`, `dim_product`, `dim_customer_history`, `sales_history` | Published from ODCS |
-| `platinum_marketing` | Materialized aggregate `fact_campaign_performance`; ordinary view `dim_campaign` | Marketing pipeline / view publication |
-| `bronze_operations` | Append-only `load_events` receipts, partitioned logically by business date and load group | Source jobs and daily gate |
+| `ingest_erp` | ERP files → `bronze_erp` → `silver_erp` | You run it when ERP files arrive |
+| `ingest_crm` | CRM files → `bronze_crm` → `silver_crm` | You run it when CRM files arrive |
+| `ingest_ads` | Advertising files → `bronze_ads` → `silver_ads` | You run it when Ads files arrive |
+| `refresh_gold` | Silver → facts/dimensions in `gold_common` | Automatically after relevant Silver changes |
+| `refresh_platinum_marketing` | Gold → campaign performance in `platinum_marketing` | Automatically after relevant Gold changes |
 
-There is **no schema prefix**. Set `catalog` to isolate a deployment; schema names are exactly as shown.
-Gold materialized views store their results in Delta, as agreed for this POC. They are not ordinary virtual
-views. Every Gold definition reads Silver directly; every Platinum definition reads Gold directly. Ordinary
-Platinum views evaluate their Gold inputs when queried. The Marketing aggregate has its own refresh job.
-Operational receipts control execution; they are not business inputs to Gold or Platinum datasets.
+`setup_poc` is the initialization job used by the setup command. `platinum_sales` contains ordinary views,
+so it needs no recurring refresh job. Source jobs also record completion in `bronze_operations.load_events`.
+Use the jobs as entry points; starting a pipeline directly bypasses those receipts.
 
-Each source has its own `src/pipelines/<source>/bronze.py` and `silver.py`. These small entrypoints register
-that source's contracted datasets through shared code. All five pipelines use serverless compute.
-Source jobs have no schedule by default; ODCS orchestration settings can add an independent schedule to each.
-The eight Gold outputs form one commerce domain. Additional domains generate separate pipelines and jobs;
-there is no requirement to put all future Gold tables in this pipeline.
-
-## What makes Gold refresh automatically
-
-The `refresh_gold` job has a native `table_update` trigger:
-
-- It monitors the eight Silver interfaces referenced by Gold contracts, with `ANY_UPDATED` semantics.
-- It waits for 60 seconds without another watched update and allows at least 120 seconds between triggers.
-- Job concurrency is one, with queueing enabled.
-- Its sole task starts a normal Gold pipeline update. Source jobs never call this job.
-
-The **Jobs trigger detects changes and starts execution**. Lakeflow then uses its dependency graph and
-refresh planner to maintain the Gold materialized views. The optimizer may reuse unchanged results,
-incrementally refresh, or recompute an output; incremental execution is not guaranteed for every query.
-Inspect the Gold pipeline event log for the actual plan and refresh costs.
-
-This is eventual, progressive enrichment: a debounce window is not an atomic multi-source batch barrier.
-A source can update several Silver tables at different moments. Gold can first show incomplete data and
-converge on a later update. `fact_attributed_sales` exposes `ERP_ONLY`, `CRM_ENRICHED`, then `COMPLETE`.
-`data_readiness` reports which sources have records and their latest timestamps. It does not certify that
-all data for a business period has arrived. The separate `daily_gate_demo` demonstrates explicit source
-completion receipts and a gate, including successful loads that add zero rows. A domain can select
-`refresh: daily` instead of `eventual`; see [configuration and limits](docs/guide-alignment.md#daily-completion).
-
-For a larger deployment, use refresh groups based on shared dependencies and freshness requirements, and
-increase the batching window where appropriate. Do not assume one trigger can watch an unlimited number
-of tables: check the workspace's current table-trigger limits. The eight-table example stays small.
-
-## Contracts are the executable source of truth
-
-The runtime reads the YAML with the official
-[`open-data-contract-standard`](https://github.com/datacontract/open-data-contract-standard-python) library.
-The library supplies the ODCS models; this project's generic interpreter executes the documented SQL subset.
-ODCS itself is not a transformation engine.
-
-| Contract field | Runtime use |
-|---|---|
-| `schema[].physicalName` | Output table/view address and schema creation |
-| `properties[].name`, `logicalType`, `physicalType` | Ordered output columns and Spark SQL types |
-| `properties[].transformLogic` | Executed Spark SQL expression for that output column |
-| `properties[].transformSourceObjects` | Column lineage documentation, checked against declared object inputs |
-| `required`, `enum` | Lakeflow expectations and Silver rejection rules |
-| `primaryKey`, `primaryKeyPosition` | Silver deduplication keys and declared output grain |
-| `unique` | Runtime uniqueness checks in Gold and Platinum |
-| Root `customProperties.key_definitions` | Namespaces, hash algorithms and arity for shared `poc_key(...)` expressions |
-| Root `customProperties.orchestration` | Domain ownership, refresh policies, receipts and optional schedules |
-| `customProperties.poc.inputs` / `from_sql` | Input references, joins, subqueries and aggregations |
-| `customProperties.poc.order_by` | Silver's deterministic latest-record ordering |
-| `customProperties.poc.history` | Optional Silver business keys, effective timestamp and attributes whose changes create history versions |
-| `customProperties.poc.row_checks` | Named, row-level SQL predicates; false/null causes rejection |
-| `customProperties.poc.unknown_member` | Literal UNKNOWN row for each Gold dimension |
-| `customProperties.poc.key_checks` | Hash-to-business-identity collision checks |
-| `customProperties.poc.demo_rows` on source objects | Sample records for the staged demo |
-| `customProperties.poc.demo_batches` on source objects | Named arrivals for the SCD2 and dimension-key demos |
-
-The `poc` values are an **ODCS custom-property extension defined by this repository**, not a portable ODCS
-execution standard. See [the execution profile](docs/contract-execution.md) for supported syntax and limits.
-Contract files are trusted, reviewed code: changing `transformLogic` changes executed SQL. The loader checks
-that object reads use declared input placeholders and the correct layer. It does not sandbox SQL functions.
-
-Silver applies tolerant casts, records invalid rows in its source's quarantine, and keeps the latest valid
-row per primary key. The customer history interface uses a composite customer/time key and additionally
-collapses unchanged repeats. Gold uses strict casts and failing expectations. Gold and Platinum queries
-fail on duplicate grains, declared hash collisions and row constraints. Informational primary-key declarations
-are emitted for their materialized views; they are not database-enforced uniqueness constraints. Platinum
-projections specify columns rather than `SELECT *`. See [key semantics](docs/guide-alignment.md#dimension-and-fact-keys).
-
-The product split is executable YAML in [`contracts/silver/erp.odcs.yaml`](contracts/silver/erp.odcs.yaml):
-
-```yaml
-name: product_family
-physicalType: STRING
-transformLogic: trim(try_element_at(split(src.product_hierarchy, '[|]', -1), 1))
-```
-
-The four-part input `PHOTOBOOK|PREMIUM|A4|LANDSCAPE` produces family, tier, format and orientation.
-Missing/extra/empty segments are quarantined. `try_element_at` and `TRY_CAST` prevent invalid inputs from
-crashing under ANSI SQL. The raw hierarchy and original rejected payload remain available for diagnosis.
-
-There are no business column lists, joins, SQL view definitions or embedded CSV strings in notebooks.
-`demo_control.py` was removed. Generic notebooks handle storage setup, view publication and example-file
-arrival. `demo/scenario.yaml` contains observations/expected results, not production transformations.
-
-## Deploy and set up
-
-Requirements: Databricks CLI, Python 3.11+ and uv to render deployment resources, a Unity Catalog catalog,
-permission to create schemas/volumes and pipelines, serverless compute, and workspace support for table-update
-triggers on the Silver materialized views.
-The job run identity needs access to those Silver objects. Use your existing `medallion-poc` CLI profile.
-
-The bundle identity remains **`medallion-architecture-poc-v2`**. The original v1 deployment and its
-`medallion_poc_*` schemas remain untouched. Pause old scheduled jobs before moving to the new POC.
-Do not delete or transfer ownership of the old tables. Data is not migrated automatically: upload source
-files to the new volumes or use the sample-arrival demo. The new source pipelines have fresh checkpoints.
-
-For the first deployment, generate resources without table watchers. This avoids asking the Jobs API to
-watch Silver or Gold tables before they exist. Enable the triggers after setup:
-
-```bash
-git pull
-UV_CACHE_DIR=/tmp/medallion-uv-cache uv sync --locked
-.venv/bin/python scripts/generate_bundle_resources.py --bootstrap
-
-databricks bundle deploy --profile medallion-poc -t dev \
-  --var catalog=main --var gold_trigger_status=PAUSED --var platinum_trigger_status=PAUSED
-
-databricks bundle run setup_poc --profile medallion-poc -t dev \
-  --var catalog=main
-
-.venv/bin/python scripts/generate_bundle_resources.py
-databricks bundle deploy --profile medallion-poc -t dev \
-  --var catalog=main --var gold_trigger_status=UNPAUSED --var platinum_trigger_status=UNPAUSED
-```
-
-`setup_poc` creates missing schemas/volumes/folders and the receipt table, initializes all three source
-pipelines, runs Gold, initializes the Platinum aggregate, and then publishes ordinary Platinum views.
-It uses no full refresh. Existing source files are processed incrementally. When converting the former
-Marketing ordinary view to an MV, preparation drops only that ordinary view; raw data is retained.
-The bootstrap generation is temporary; normal generation restores the checked-in watchers with the same
-job/pipeline IDs. Keep both triggers absent or paused during setup. The setup notebook only prepares storage
-and the view-to-MV conversion; use the setup **job** for complete initialization.
-
-The explicit resource `pause_status` is controlled by `gold_trigger_status`. The target is named `dev`,
-but deliberately omits `mode: development`: that mode forbids an UNPAUSED trigger preset and applies
-development defaults that pause automatic triggers. Check **commerce Gold refresh → Schedules & Triggers**
-after deployment.
-Normal deployments default to UNPAUSED. Pause both trigger variables for setup/maintenance.
-The setup does not require an API credential inside a notebook or notebook-driven changes to job schedules.
-
-## Demonstrate separate arrivals
-
-After setup and enabling the trigger, run:
-
-```bash
-databricks bundle run medallion_poc_demo --profile medallion-poc -t dev \
-  --var catalog=main
-```
-
-The demo stages ERP examples, runs `ingest_erp`, then **only observes** the Gold/Platinum results until
-`ERP_ONLY` appears. It repeats for CRM (`CRM_ENRICHED`) and Ads (`COMPLETE`). It never calls the Gold pipeline
-or `refresh_gold`. If the automatic trigger is paused or broken, the observation task fails after 15 minutes
-with a diagnostic rather than silently refreshing Gold itself. Startup and trigger delays can take minutes.
-
-The same `OL100` order ultimately has CHF 59.80 attributed revenue, CHF 20.00 ad spend and ROAS 2.99.
-This example uses a single currency; multi-currency reporting needs currency-aware grain/conversion rules. `P_BAD`
-is retained in Bronze and quarantined in Silver. Ads also supplies an undeclared `placement_type`, retained
-in Bronze `_rescued_data` while the Silver interface stays stable.
-
-Run the staged sequence against an initially empty POC catalog. The demo checks that Gold readiness reports no existing
-Silver records before beginning; it does not clear landing files, reset checkpoints or delete raw records.
-For another full demonstration use another catalog. Identical example files are content-addressed and
-never overwritten; ingestion retries do not append the same file again.
-
-Outside the demo, upload immutable new CSV files and run only the corresponding source job:
+In this POC, source arrivals are immutable CSV files, for example:
 
 ```text
-/Volumes/main/bronze_erp/landing/erp_orders/<new-file>.csv
-/Volumes/main/bronze_crm/landing/crm_contacts/<new-file>.csv
-/Volumes/main/bronze_ads/landing/ads_campaigns/<new-file>.csv
+/Volumes/main/bronze_erp/landing/erp_orders/new-orders.csv
+/Volumes/main/bronze_crm/landing/crm_contacts/new-contacts.csv
+/Volumes/main/bronze_ads/landing/ads_campaigns/new-campaigns.csv
 ```
+
+After uploading files, run the corresponding job (or choose **Run now** in Jobs):
 
 ```bash
-databricks bundle run ingest_crm --profile medallion-poc -t dev --var catalog=main
+databricks bundle run ingest_erp --profile medallion-poc -t dev --var catalog=main
 ```
 
-That job stops at Silver. Watch the independently triggered `refresh_gold` run, then query:
+Repeat with `ingest_crm` or `ingest_ads` as those sources arrive. Observe `refresh_gold` and the Marketing
+refresh job, then query:
 
 ```sql
 SELECT order_line_id, completeness_status FROM main.gold_common.fact_attributed_sales;
@@ -215,57 +82,53 @@ SELECT * FROM main.platinum_sales.sales_detail;
 SELECT * FROM main.platinum_marketing.fact_campaign_performance;
 ```
 
-After changing an ordinary Platinum view contract, run `publish_platinum_sales`, `publish_platinum_marketing`,
-or `publish_platinum_views` to replace its definitions. For a Marketing aggregate expression change, deploy
-and run `refresh_platinum_marketing`. Data changes in Gold need no ordinary-view republication and trigger
-the Marketing MV job automatically. After changing a Gold expression without a Silver data
-change, explicitly run `refresh_gold` once: table-update triggers monitor data commits, not YAML edits.
+## Where the transformations live
 
-## Demonstrate SCD Type 2 customer history
+Open these files rather than tracing registration helpers:
 
-The additional `scd2_demo` job shows a customer moving countries, an unchanged repeat, and a late-arriving
-historical change. It can run after the enrichment demo using separate sample IDs. After installing the
-new definitions with the appropriate setup or upgrade sequence, run:
+| Question | Authoritative contract |
+|---|---|
+| Which columns arrive from each source? | [ERP](contracts/source/erp.odcs.yaml), [CRM](contracts/source/crm.odcs.yaml), [Ads](contracts/source/ads.odcs.yaml) |
+| How is each field cleaned, cast or split? | [ERP Silver](contracts/silver/erp.odcs.yaml), [CRM Silver](contracts/silver/crm.odcs.yaml), [Ads Silver](contracts/silver/ads.odcs.yaml): `transformLogic` on each column |
+| How are facts and dimensions built? | [Commerce Gold](contracts/gold/commerce_model.odcs.yaml): complete SQL under each object's `poc.query` |
+| What do analysts query? | [Sales](contracts/platinum/sales_mart.odcs.yaml), [Marketing](contracts/platinum/marketing_mart.odcs.yaml): complete SQL under `poc.query` |
 
-```bash
-databricks bundle run scd2_demo --profile medallion-poc -t dev --var catalog=main
+Gold and Platinum now contain whole readable SELECT statements, including their joins, instead of splitting
+SQL expressions across individual column definitions. Column names, types, grain and quality rules remain
+in ODCS. Query aliases must match the contract's columns. `{{ alias }}` refers to a declared preceding-layer
+input; `POC_KEY(...)` uses the shared namespaced key definition from the Gold contract.
+
+For the product-splitting example, find `product_family` in ERP Silver:
+
+```yaml
+transformLogic: trim(try_element_at(split(src.product_hierarchy, '[|]', -1), 1))
 ```
 
-`gold_common.dim_customer_history` retains versions with `customer_version_key`, `valid_from`, `valid_to`
-and `is_current`. Sales facts store only the stable entity key; Platinum resolves a version by order timestamp.
-Query `platinum_sales.sales_history` to see historical country values; `sales_detail` keeps current values.
-The demo only ingests ERP and waits for automatically triggered Gold updates. See [the complete walkthrough](docs/scd2.md)
-for upgrade commands, expected rows, contract rules, late-arrival behavior and cost considerations.
+`PHOTOBOOK|PREMIUM|A4|LANDSCAPE` becomes family, tier, format and orientation. Invalid records remain in
+Bronze and appear in `silver_erp.contract_quarantine`. Silver normalizes business IDs and retains the latest
+valid record per key. Gold reads only Silver; Platinum reads only Gold. No same-layer table dependencies.
+After editing contracts, rerun the setup command to deploy definitions, refresh outputs and publish views.
 
-## Demonstrate missing and late dimensions
+The official ODCS Python library loads the YAML. `poc.query` and the other `poc` settings are this repository's
+execution extension, explained in [the contract reference](docs/contract-execution.md).
 
-Run `key_handling_demo` after setup with automatic refresh enabled. It creates two sales: one with missing
-customer/product IDs, and one with present IDs whose dimension rows arrive later. The first uses UNKNOWN
-members. The second stays visible as UNMATCHED, then becomes MATCHED without changing its fact keys.
-The [walkthrough](docs/guide-alignment.md) includes SQL queries, daily-gate commands and deployment limits.
+## Follow one order, then explore optional examples
 
-## Edit and validate
+The [walkthrough](docs/walkthrough.md) follows order line `OL100` from ERP-only data to CRM and Ads enrichment.
+It explains which job runs and what changes at each layer. The [optional demos](docs/demos.md) include
+staged arrivals, UNKNOWN/late dimensions, SCD2 and the daily completion gate. They are excluded by default.
 
-Python 3.11+ and Java 17+ are required for local Spark tests:
+## Practical limits
 
-```bash
-UV_CACHE_DIR=/tmp/medallion-uv-cache uv sync --locked --extra dev
-.venv/bin/python scripts/fetch_odcs_schema.py
-.venv/bin/python scripts/validate_contracts.py
-.venv/bin/python scripts/generate_bundle_resources.py
-.venv/bin/pytest
-.venv/bin/ruff check .
-```
+- Automatic refresh is eventual. A 60-second quiet period / 120-second minimum trigger interval batches
+  changes; it does not certify that every source completed a business day. The optional daily gate uses receipts.
+- MVs store results, but their refresh may recompute data. History and quality windows need measurement at scale.
+- UNKNOWN is only for a missing dimension ID. A present but late ID keeps its deterministic key and matches later.
+- Gold facts keep entity keys. Platinum resolves customer history by event time in `[valid_from, valid_to)`.
+- Local Spark tests cannot prove Databricks trigger delivery, Auto Loader behavior or live incremental refresh.
+- Use distinct catalogs for distinct environments; `dev` and `prod` do not automatically change the catalog.
 
-Runtime transformations read YAML directly. `generate_bundle_resources.py` only produces deployment
-resources: source pipeline/job definitions and the Gold trigger's watched tables. Commit its generated
-`resources/medallion_poc.yml` after changing contract names or dependencies. CI checks for drift. `--bootstrap` temporarily omits the watcher for first-time setup; restore normal
-generation before committing or enabling automatic refresh.
-When adding a source, also add its two small pipeline entrypoints following the existing source folders.
-
-Local tests execute the actual Silver/Gold/Platinum SQL under Spark ANSI mode, including the three arrival
-stages, SCD2 intervals/temporal joins/late corrections, output types/grains, invalid values and a changed
-contract expression/output column. Registration
-tests simulate Lakeflow without `__file__`; setup and example-file tests check repeatability. These tests
-cannot prove Auto Loader behavior, native trigger delivery, permissions or Lakeflow incremental refresh
-plans: the staged Databricks job is the workspace acceptance test.
+For development checks: `uv sync --locked --extra dev`, then `uv run python scripts/validate_contracts.py`,
+`uv run pytest`, `uv run ruff check .`, and `uv run python scripts/generate_bundle_resources.py --check`.
+The last check expects the default resource set. Regenerate without flags after local demo deployments
+before committing generated YAML. See [the migration notes](docs/guide-alignment.md) for older deployments.

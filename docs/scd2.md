@@ -20,7 +20,8 @@ and `dim_customer` retain their existing meaning. CRM and product attributes are
 
 ## Install the updated definitions
 
-For a new deployment, follow the [README's bootstrap/setup instructions](../README.md#deploy-and-set-up).
+Enable the optional demo jobs with `uv run python scripts/setup_poc.py --demos` first.
+For a new deployment, follow the [README setup instructions](../README.md#set-up-with-one-command).
 For an existing v2 deployment, follow the [upgrade instructions](guide-alignment.md#upgrade-an-existing-v2-deployment).
 The key representation now changes from hex STRING to BINARY, and facts no longer publish a version key.
 The explicit upgrade job rebuilds Gold and Platinum materializations from their preceding layers. Source
@@ -105,7 +106,7 @@ valid row's tracked attributes with the preceding row. Null-safe comparisons sup
 returning to a previous country after another country creates a new version. Metadata and unrelated fields
 do not open versions. The separate current-state Silver table still retains the latest valid full record.
 
-Gold contract expressions define the validity columns with `lead(updated_at)`, `is_current`, and the key.
+The history object's complete Gold `poc.query` defines the validity columns with `lead(updated_at)`, `is_current`, and the key.
 A version key is a SHA256 BINARY value derived from customer ID and effective timestamp in epoch microseconds,
 using the shared `customer_version` namespace. Use `hex(customer_version_key)` to display it as text.
 It does not change merely because a file is reingested, a version closes, or an unchanged repeat arrives.

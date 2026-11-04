@@ -31,32 +31,21 @@ until the rebuild and view publication finish. Stop source schedules, pause auto
 active source, Gold and Platinum updates finish before starting the upgrade.
 
 ```bash
-git pull
-uv sync --locked
-.venv/bin/python scripts/generate_bundle_resources.py --bootstrap
-
-databricks bundle deploy --profile medallion-poc -t dev \
-  --var catalog=main --var gold_trigger_status=PAUSED --var platinum_trigger_status=PAUSED
-
-databricks bundle run upgrade_poc --profile medallion-poc -t dev --var catalog=main
-
-.venv/bin/python scripts/generate_bundle_resources.py
-databricks bundle deploy --profile medallion-poc -t dev \
-  --var catalog=main --var gold_trigger_status=UNPAUSED --var platinum_trigger_status=UNPAUSED
+uv run python scripts/setup_poc.py --profile medallion-poc --catalog main --upgrade
 ```
 
-`--bootstrap` removes both sets of table watchers so the new watcher can be installed after its inputs exist.
-It preserves the existing job/pipeline resource IDs. It does not remove optional schedules you have configured;
-pause those separately in Jobs for maintenance.
+Use `--upgrade` only for the older STRING-to-BINARY schema migration described above. For a fresh catalog
+or the current binary-key deployment, omit that flag. The command waits for existing jobs/pipelines,
+removes watchers, pauses schedules, initializes the layers, and enables automatic refresh after success.
 
-`upgrade_poc` prepares storage, runs source pipelines **without full refresh**, then fully refreshes derived
-Gold and Platinum MVs and publishes ordinary views. Bronze records, landing files and source checkpoints
-remain intact. The preparation step drops only an existing ordinary view at the name of a contracted
-Platinum MV; it never drops source data or an existing MV. Reapply any grants you had attached to that old
-Marketing view. If an upgrade task fails, repair the job before enabling watchers again.
+Normal setup never requests a full refresh. Explicit upgrade fully refreshes only Gold/Platinum MVs;
+source pipelines retain Bronze history and ingestion checkpoints. The preparation step replaces only an
+ordinary view whose contract now declares a Platinum MV. Reapply any grants attached to that old view.
+If a task fails, repair the cause and rerun the same command. Watchers stay absent when initialization fails.
 
-For a fresh catalog, follow [README setup](../README.md#deploy-and-set-up) and run `setup_poc` instead.
-After setup, ordinary source jobs can run independently. No `schema_prefix` variable is used.
+The simplified default deployment has five operational jobs and one setup job. Optional demo and legacy
+maintenance job definitions are removed, while pipeline IDs and data remain. Add `--demos` to setup if you
+want the examples below. The historical manual bootstrap/deploy sequence is now handled by the command.
 
 ## Dimension and fact keys
 
@@ -93,7 +82,7 @@ but do not enforce uniqueness. No identity columns or row-number-generated entit
 
 ## Run the missing/late dimension demo
 
-After setup/upgrade, enable automatic Gold refresh and run:
+After setup/upgrade with `--demos`, enable automatic Gold refresh and run:
 
 ```bash
 databricks bundle run key_handling_demo --profile medallion-poc -t dev --var catalog=main
@@ -144,7 +133,7 @@ In production, the source job must start only when the producer has confirmed de
 Auto Loader finding no new files cannot distinguish an empty delivery from one that has not arrived.
 That producer acknowledgement is a source-specific integration, beyond these sample-file pipelines.
 
-To demonstrate completion gating separately from eventual refresh, pause the automatic Gold trigger,
+With optional jobs enabled (`setup_poc.py --demos`), pause the automatic Gold trigger to demonstrate completion gating separately from eventual refresh,
 let any active Gold run finish, and run:
 
 ```bash

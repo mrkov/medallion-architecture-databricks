@@ -19,8 +19,8 @@ that source's Bronze schema's `landing` volume, under a folder named after the s
 
 Every output property specifies its `name`, ODCS `logicalType` and Spark `physicalType`. Supported physical
 types are STRING, BINARY, BOOLEAN, INT, BIGINT, DATE, TIMESTAMP and DECIMAL(precision,scale). BINARY uses ODCS
-`logicalType: string` with its explicit physical type. Silver and later layers
-also require `transformLogic`. Runtime projection order follows the property order. Silver uses TRY_CAST;
+`logicalType: string` with its explicit physical type. Silver properties require `transformLogic`.
+Gold and Platinum declare a complete `poc.query` instead. Runtime output order follows the property order. Silver uses TRY_CAST;
 Gold and Platinum use CAST. Input strings must match Spark's accepted timestamp/date formats.
 
 ## Transformations
@@ -42,8 +42,28 @@ customProperties:
         HIERARCHY_SEGMENT_COUNT: "size(split(product_hierarchy_raw, '[|]', -1)) = 4"
 ```
 
-`inputs` maps aliases to contracted objects; `from_sql` defines the FROM/JOIN relation used by the generated
-SELECT. Each input must appear as a `{{ alias }}` placeholder. Subqueries and CTEs are allowed. All table
+`inputs` maps aliases to contracted objects. Silver uses `from_sql: '{{ raw }} AS src'` with per-column
+expressions. Gold and Platinum put the complete business query together in one readable SQL block:
+
+```yaml
+inputs:
+  line: silver.erp_order_lines
+  ord: silver.erp_orders
+query: |
+  SELECT
+    line.order_line_id AS order_line_id,
+    line.quantity * line.unit_price AS line_amount
+  FROM {{ line }} AS line
+  JOIN {{ ord }} AS ord ON line.order_id = ord.order_id
+```
+
+This abbreviated example needs corresponding properties for `order_line_id` and `line_amount`.
+Every selected expression must have an alias, and the aliases must match the properties in order.
+The loader rejects extra/missing/reordered columns, multiple statements and competing per-column
+`transformLogic` definitions. It casts the query results to the contract's declared types before applying
+unknown members and quality checks. There is one authoritative query, not a generated SQL copy to edit.
+
+Each input must appear as a `{{ alias }}` placeholder. Subqueries and CTEs are allowed. All table
 reads must resolve through placeholders; fully qualified or undeclared table reads are rejected. Column
 `transformSourceObjects`, when present, must refer to declared inputs. SQL functions operate in the
 Databricks/Spark dialect. This is not a SQL security sandbox or a general-purpose ODCS engine.
@@ -94,8 +114,8 @@ metadata remain documentation. Add runtime support and tests before relying on a
 ## Shared keys and unknown members
 
 The Gold contract's root `customProperties.key_definitions` is loaded once into the catalog. Each entry has
-`namespace`, `algorithm` (`sha256` or `xxhash64`) and positive integer `arity`. A property can use
-`poc_key('customer', ord.customer_id)` in `transformLogic`; the generic Python compiler expands it to Spark
+`namespace`, `algorithm` (`sha256` or `xxhash64`) and positive integer `arity`. A Gold query can use
+`POC_KEY('customer', ord.customer_id) AS customer_key`; the generic Python compiler expands it to Spark
 SQL in both fact and dimension definitions. Definitions are shared across contracts. No SQL UDF installation
 or ID allocation table is needed. Silver's explicit transforms standardize business identifiers first.
 
@@ -127,7 +147,15 @@ publication jobs. The configuration also declares the operational receipt schema
 and daily demo date. See [the orchestration example](guide-alignment.md#daily-completion).
 
 The generated YAML is checked into Git for ordinary `databricks bundle deploy` usage; CI's `--check` prevents
-drift. Eventual jobs use native ANY_UPDATED triggers with a 60-second quiet period and a 120-second minimum
+drift from the default deployment: five operational jobs plus `setup_poc`. Optional examples are included
+with `--demos`; legacy maintenance helpers with `--maintenance`. These options leave the five pipeline
+resource keys unchanged. Jobs carry a `poc_role` tag so examples remain separate in the UI.
+
+Use `uv run python scripts/setup_poc.py` to deploy and initialize safely with one command. It removes table
+watchers during initialization and pauses configured schedules, then restores the selected refresh policy
+only after the setup job succeeds. An initialization failure retains bootstrap YAML for a safe retry.
+
+Eventual jobs use native ANY_UPDATED triggers with a 60-second quiet period and a 120-second minimum
 interval. These are batching controls. Daily gates use successful source receipts, including zero-row loads.
 Job queueing serializes runs of the same refresh job; setup/upgrade must run while automatic triggers are
 paused. Lakeflow owns refresh planning. Window-based quality/history queries can require full recomputation.

@@ -22,7 +22,7 @@ def test_only_previous_layer_inputs_are_accepted(contracts, layer, allowed):
 
 def test_undeclared_sql_table_read_is_rejected(contracts):
     obj = contracts.objects["gold.dim_product"]
-    settings(obj)["from_sql"] += " JOIN secret.other_table ON true"
+    settings(obj)["query"] += " JOIN secret.other_table ON true"
     with pytest.raises(ValueError, match="all table reads"):
         validate_catalog(contracts)
 
@@ -33,3 +33,16 @@ def test_bronze_preserves_raw_data_and_supported_metadata(repository_root):
     assert '"delta.appendOnly": "true"' in source
     assert "_metadata.file_path" in source
     assert "input_file_name" not in source
+
+
+@pytest.mark.parametrize("mutation", ["alias", "second_statement", "duplicate_definition"])
+def test_complete_queries_have_one_authoritative_definition_and_match_contract_columns(contracts, mutation):
+    obj = contracts.objects["gold.fact_sales"]
+    if mutation == "alias":
+        settings(obj)["query"] = settings(obj)["query"].replace("AS order_line_id", "AS typo")
+    elif mutation == "second_statement":
+        settings(obj)["query"] += "; SELECT * FROM secret.table"
+    else:
+        obj["properties"][0]["transformLogic"] = "line.order_line_id"
+    with pytest.raises(ValueError, match="query"):
+        validate_catalog(contracts)

@@ -107,7 +107,7 @@ def test_contract_check_fails_on_duplicate_fact_grain(spark, contracts):
 def test_collision_check_fails_even_when_version_grain_is_unique(spark, contracts):
     obj = deepcopy(contracts.objects["gold.dim_customer_history"])
     # Simulate an entity-hash collision; version keys remain distinct.
-    next(p for p in obj["properties"] if p["name"] == "customer_key")["transformLogic"] = "unhex('00')"
+    settings(obj)["query"] = settings(obj)["query"].replace("POC_KEY('customer', src.customer_id)", "unhex('00')")
     settings(obj).pop("unknown_member")
     spark.sql(
         "SELECT 'C1' customer_id, 'N1' customer_number, 'CH' country_code, TIMESTAMP '2026-10-01' updated_at "
