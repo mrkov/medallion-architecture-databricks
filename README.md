@@ -112,14 +112,20 @@ FROM <catalog>.ops.quality_log WHERE rows_failed > 0 ORDER BY logged_at DESC;
 Needs a Unity Catalog workspace with serverless pipelines and an existing catalog.
 
 ```bash
-databricks bundle deploy -t dev --var catalog=<catalog>
-scripts/drop_files.sh <catalog> batch_1        # erp + crm start on file arrival
-databricks bundle run -t dev job_load_ads --var catalog=<catalog>   # ads is scheduled; run it once by hand
+scripts/bootstrap.sh <catalog>          # first time only
+scripts/drop_files.sh <catalog> batch_2
+databricks bundle run -t dev job_load_ads --var catalog=<catalog>   # ads is scheduled; run it by hand to see it now
 ```
 
-Then watch: the load jobs finish → `job_gold_core` starts by itself →
-`job_gold_sales` → `job_gold_marketing`. Drop `batch_2` to see updates,
-deduplication and the schema-drift warning (ads spend gains a `Currency` column).
+The first deployment needs the bootstrap script because a table-update trigger
+can only be created once the tables it watches exist: it deploys, loads
+`batch_1`, builds gold once, and deploys again to add the gold jobs. From then
+on a plain `databricks bundle deploy` is enough.
+
+After dropping `batch_2`, watch the jobs start by themselves: `job_load_erp`
+and `job_load_crm` (file arrival) → `job_gold_core` → `job_gold_sales` →
+`job_gold_marketing` (table updates). The batch shows updates, deduplication
+and the schema-drift warning (ads spend gains a `Currency` column).
 
 The sample files are dirty on purpose:
 
@@ -157,5 +163,12 @@ gold triggers.
   triggers), so two people deploying `dev` to one workspace share the resources.
 - Without `sequenceBy`, rows with the same key inside one file have no defined winner.
 - Dropped rows are counted, not quarantined.
+- A file-arrival trigger only sees files that land after its first check, about
+  a minute after the job is created. Files dropped right after the very first
+  deploy may need one manual run.
+- When a load touches several domains, a gold job can run twice: once for its
+  own silver tables and again when a gold table it reads has been refreshed.
+- In `ops.quality_log`, silver rules are reported under `<table>_cleaned`, the
+  view where they are applied.
 - A table-update trigger accepts a limited number of tables; a very wide domain
   would need to trigger on fewer, representative tables.

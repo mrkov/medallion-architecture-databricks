@@ -43,13 +43,16 @@ TABLE_RUNS = """
 SELECT
   origin.flow_name                                                              AS table_name,
   max_by(details:flow_progress.status::string, timestamp)                       AS status,
-  sum(coalesce(details:flow_progress.metrics.num_output_rows::bigint, 0))       AS rows_written,
+  -- appends report num_output_rows, AUTO CDC upserts report num_upserted_rows
+  sum(coalesce(details:flow_progress.metrics.num_output_rows::bigint,
+               details:flow_progress.metrics.num_upserted_rows::bigint, 0))     AS rows_written,
   sum(coalesce(details:flow_progress.data_quality.dropped_records::bigint, 0))  AS rows_dropped,
   min(timestamp)                                                                AS started_at,
   max(timestamp)                                                                AS ended_at,
   min_by(message, timestamp) FILTER (WHERE level = 'ERROR')                     AS error_message
 FROM {event_log}
 WHERE event_type = 'flow_progress' AND origin.update_id = '{update_id}'
+  AND details:flow_progress.status IS NOT NULL   -- skip resource-metric events
 GROUP BY origin.flow_name
 """
 

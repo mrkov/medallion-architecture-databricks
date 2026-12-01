@@ -8,7 +8,7 @@ resources:
       serverless: true
       root_path: ../src/gold/sales
       libraries:
-        - glob: { include: ../src/gold/sales/*.sql }
+        - glob: { include: ../src/gold/sales/** }
       event_log: { catalog: "${var.catalog}", schema: "${resources.schemas.ops.name}", name: event_log_pl_gold_sales }
       tags: { layer: gold, domain: sales }
 
