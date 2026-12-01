@@ -1,0 +1,114 @@
+# ODCS v3.2.0 contract for the advertising platform export.
+apiVersion: v3.2.0
+kind: DataContract
+id: lakehouse-ads
+name: ads
+version: 1.0.0
+status: active
+domain: marketing
+description:
+  purpose: Campaign master data and daily spend from the advertising platform.
+  usage: Cleansed, typed and deduplicated campaign data in silver_ads. No business rules applied.
+
+servers:
+  - server: dev
+    type: databricks
+    environment: dev
+    catalog: lakehouse_dev
+    schema: silver_ads
+  - server: prod
+    type: databricks
+    environment: prod
+    catalog: lakehouse_prod
+    schema: silver_ads
+
+schema:
+  # --------------------------------------------------------------- campaigns
+  - name: campaigns
+    physicalName: campaigns
+    physicalType: table
+    description: One row per advertising campaign.
+    customProperties:
+      - property: landing            # relative to /Volumes/<catalog>/landing/ads/
+        value: { path: campaigns, format: csv, options: { header: "true" } }
+      # no sequenceBy: the export has no change timestamp, so the latest ingested row wins
+    properties:
+      - name: campaign_code
+        description: Campaign code, shared with ERP orders for attribution.
+        logicalType: string
+        physicalType: string
+        primaryKey: true
+        primaryKeyPosition: 1
+        required: true
+        transformSourceObjects: [CampaignCode]
+        transformLogic: upper(trim(CampaignCode))
+      - name: campaign_name
+        description: Campaign display name.
+        logicalType: string
+        physicalType: string
+        required: true
+        transformSourceObjects: [CampaignName]
+      - name: channel
+        description: Advertising channel.
+        logicalType: string
+        physicalType: string
+        transformSourceObjects: [Channel]
+      - name: start_date
+        description: First day of the campaign.
+        logicalType: date
+        physicalType: date
+        transformSourceObjects: [StartDate]
+      - name: end_date
+        description: Last day of the campaign.
+        logicalType: date
+        physicalType: date
+        transformSourceObjects: [EndDate]
+
+  # ------------------------------------------------------------------- spend
+  - name: spend
+    physicalName: spend
+    physicalType: table
+    description: One row per campaign and day.
+    customProperties:
+      - property: landing
+        value: { path: spend, format: csv, options: { header: "true" } }
+    properties:
+      - name: campaign_code
+        description: Campaign code.
+        logicalType: string
+        physicalType: string
+        primaryKey: true
+        primaryKeyPosition: 1
+        required: true
+        transformSourceObjects: [CampaignCode]
+        transformLogic: upper(trim(CampaignCode))
+      - name: spend_date
+        description: Day the spend occurred.
+        logicalType: date
+        physicalType: date
+        primaryKey: true
+        primaryKeyPosition: 2
+        required: true
+        transformSourceObjects: [Day]
+      - name: impressions
+        description: Number of ad impressions.
+        logicalType: integer
+        physicalType: bigint
+        transformSourceObjects: [Impressions]
+      - name: clicks
+        description: Number of ad clicks.
+        logicalType: integer
+        physicalType: bigint
+        transformSourceObjects: [Clicks]
+      - name: cost_eur
+        description: Media cost in EUR.
+        logicalType: number
+        physicalType: decimal(12,2)
+        transformSourceObjects: [CostEUR]
+        quality:
+          - name: cost_not_negative
+            type: custom
+            engine: lakeflow
+            implementation: cost_eur IS NULL OR cost_eur >= 0
+            dimension: accuracy
+            severity: warning

@@ -1,0 +1,71 @@
+# ODCS v3.2.0 contract for the CRM source (JSON lines files).
+apiVersion: v3.2.0
+kind: DataContract
+id: lakehouse-crm
+name: crm
+version: 1.0.0
+status: active
+domain: customer
+description:
+  purpose: Marketing contacts exported from the CRM, linked to ERP customers.
+  usage: Cleansed, typed and deduplicated CRM contacts in silver_crm. No business rules applied.
+
+servers:
+  - server: dev
+    type: databricks
+    environment: dev
+    catalog: lakehouse_dev
+    schema: silver_crm
+  - server: prod
+    type: databricks
+    environment: prod
+    catalog: lakehouse_prod
+    schema: silver_crm
+
+schema:
+  - name: contacts
+    physicalName: contacts
+    physicalType: table
+    description: One row per CRM contact (latest version).
+    customProperties:
+      - property: landing            # relative to /Volumes/<catalog>/landing/crm/
+        value: { path: contacts, format: json }
+      - property: sequenceBy
+        value: modified_at
+    properties:
+      - name: contact_id
+        description: CRM contact identifier.
+        logicalType: string
+        physicalType: string
+        primaryKey: true
+        primaryKeyPosition: 1
+        required: true
+        transformSourceObjects: [contactId]
+      - name: customer_id
+        description: ERP customer number this contact belongs to.
+        logicalType: integer
+        physicalType: bigint
+        transformSourceObjects: [erpCustomerId]
+      - name: email
+        description: Contact e-mail, lower-cased.
+        logicalType: string
+        physicalType: string
+        classification: confidential
+        transformSourceObjects: [email]
+        transformLogic: lower(trim(email))
+      - name: segment
+        description: Marketing segment assigned in the CRM.
+        logicalType: string
+        physicalType: string
+        transformSourceObjects: [segment]
+      - name: has_marketing_consent
+        description: Whether the contact agreed to receive marketing.
+        logicalType: boolean
+        physicalType: boolean
+        transformSourceObjects: [marketingConsent]
+      - name: modified_at
+        description: Last modification timestamp in the CRM.
+        logicalType: timestamp
+        physicalType: timestamp
+        required: true
+        transformSourceObjects: [modifiedAt]

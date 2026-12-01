@@ -1,169 +1,161 @@
-# Four layers, three independent sources
+# Lakehouse POC — contract-driven medallion on Databricks
 
-This POC shows one idea: **ERP, CRM and advertising data arrive independently; Gold refreshes when its
-Silver inputs change, and Platinum serves the results.** ODCS contracts define the data and transformations.
+Source files reach silver because a **data contract** (ODCS v3.2.0) says how.
+Gold is plain **SQL files**. Everything runs as Lakeflow Declarative Pipelines,
+deployed with a Databricks Asset Bundle.
 
-```mermaid
-flowchart LR
-  ERP[ERP job: Bronze → Silver] --> G[Gold refresh job: facts and dimensions]
-  CRM[CRM job: Bronze → Silver] --> G
-  ADS[Ads job: Bronze → Silver] --> G
-  G --> V[Platinum ordinary views]
-  G --> M[Marketing refresh job: materialized aggregate]
+```
+ landing volume            bronze_<source>           silver_<source>             gold_core / gold_<domain>
+ /Volumes/<cat>/landing/   raw strings,              renamed, trimmed, typed,    business rules,
+ <source>/<table>/         append-only               deduplicated                data integration
+        │                        │                         │                            │
+        └── ingest_bronze_<source> ──► pl_silver_<source> ─┘                            │
+            └────────── job_load_<source> ───────────┘      table changed?              │
+              (file arrival or schedule)                         └── job_gold_<domain> ─┘
+                                                                     └ pl_gold_<domain> (src/gold/<domain>/*.sql)
+        driven by contracts/<source>.odcs.yaml                       driven by SQL files
 ```
 
-Arrows between jobs represent table-update triggers. Ordinary views read Gold when queried.
-A **pipeline** defines and owns datasets. A **job** starts a pipeline and records its run/completion.
+## Where to look
 
-## Set up with one command
+| You want to understand… | Read |
+|---|---|
+| what a source looks like and how it is cleaned | `contracts/<source>.odcs.yaml` |
+| how bronze is built | `src/pipelines/bronze.py` (35 lines) → `src/lakehouse/bronze.py` |
+| how silver is built | `src/pipelines/silver.py` (60 lines) → `src/lakehouse/silver.py`, `quality.py` |
+| a gold table | `src/gold/<domain>/<table>.sql` — one file, one object |
+| what runs when | `resources/load_<source>.yml`, `resources/gold_<domain>.yml` |
 
-Prerequisites: `uv`, the Databricks CLI, an authenticated `medallion-poc` profile, a Unity Catalog catalog
-and permission to create schemas, volumes, jobs and serverless pipelines. If authentication has expired,
-run `databricks auth login --host <your-workspace-url> --profile medallion-poc` first.
+The reusable code is five small modules in `src/lakehouse/`:
 
-From this checkout:
+| Module | Does |
+|---|---|
+| `contract.py` | reads the ODCS YAML into `Contract` → `Table` → `Column` |
+| `bronze.py` | Auto Loader read of the landing folder, all columns as strings, lineage columns |
+| `silver.py` | rename, trim, cast (`clean`) and the silver schema with column comments |
+| `quality.py` | contract → `drop` / `warn` expectations |
+| `logger.py` | JSON-lines logger used by every layer |
 
-```bash
-uv run python scripts/setup_poc.py --profile medallion-poc --catalog main
-```
+## How the contract drives bronze and silver
 
-The command checks authentication and existing runs, deploys without table watchers, initializes
-Bronze → Silver → Gold → Platinum, then enables automatic refresh. It pauses configured schedules during
-initialization and restores them afterwards. Stop manually launching other runs while setup is in progress.
-If initialization fails, it stops with watchers removed: fix the reported task error and rerun the same command.
-You no longer need to generate bootstrap YAML, deploy twice and enable triggers yourself.
+| In the contract (ODCS field) | Effect |
+|---|---|
+| `name` (contract) | schemas `bronze_<name>`, `silver_<name>` |
+| `schema[].name` | table name in both schemas |
+| `customProperties.landing` | folder, file format and reader options for Auto Loader |
+| `customProperties.sequenceBy` | which row is newest when deduplicating (default: latest ingested) |
+| `properties[].transformSourceObjects` | source column that feeds the silver column (rename) |
+| `properties[].transformLogic` | optional SQL over source columns, for cleansing such as `lower(trim(EMAIL))` |
+| `properties[].physicalType` | silver type; uncastable values become NULL and are counted |
+| `properties[].logicalTypeOptions.format` | date/timestamp pattern in the source, e.g. `dd.MM.yyyy` |
+| `properties[].primaryKey` | dedup key: newest row per key wins (AUTO CDC, SCD type 1) |
+| `properties[].required` | rows with NULL are **dropped** and counted |
+| `properties[].enum` | **warn** when the value is not in the list |
+| `properties[].quality` (`type: custom`, `engine: lakeflow`) | row-level SQL rule; `severity: error` drops, anything else warns |
+| `properties[].description` | silver column comment |
 
-The same command works for a fresh catalog and an existing deployment of the current POC. It keeps the
-bundle name `medallion-architecture-poc-v2`, the five pipeline resource keys, table names and source checkpoints.
-Use your original deployment user, target and catalog. Normal setup never requests a full refresh.
-A default deployment removes the old optional demo/maintenance **job definitions**, while retaining all five
-pipelines and their data. To retain the demo jobs, add `--demos`.
+Files with columns the contract does not know keep loading; the extras go to
+`_rescued_data` in bronze and raise the `no_columns_outside_contract` warning.
 
-Only when upgrading an older deployment with STRING hash keys to this project's BINARY keys, add `--upgrade`.
-That explicitly rebuilds derived Gold/Platinum outputs; it never full-refreshes a source pipeline.
+Silver does cleansing, renaming, typing and deduplication only. Keep
+`transformLogic` technical — anything that needs a business decision or a
+second table belongs in a gold SQL file.
 
-## What you run normally
+## Naming convention
 
-The default deployment has **five operational jobs and one `[SETUP]` job**. Filter Jobs by tag
-`poc_role=operations` to show only the normal workflow. All five pipelines use triggered serverless execution.
+Names are `[<target>] <name>`; the first word of `<name>` tells you what it is.
 
-| Job key | What it does | When it runs |
+| Kind | Pattern | Example |
 |---|---|---|
-| `ingest_erp` | ERP files → `bronze_erp` → `silver_erp` | You run it when ERP files arrive |
-| `ingest_crm` | CRM files → `bronze_crm` → `silver_crm` | You run it when CRM files arrive |
-| `ingest_ads` | Advertising files → `bronze_ads` → `silver_ads` | You run it when Ads files arrive |
-| `refresh_gold` | Silver → facts/dimensions in `gold_common` | Automatically after relevant Silver changes |
-| `refresh_platinum_marketing` | Gold → campaign performance in `platinum_marketing` | Automatically after relevant Gold changes |
+| Ingestion pipeline (files → bronze) | `ingest_bronze_<source>` | `[dev] ingest_bronze_erp` |
+| Transformation pipeline | `pl_<layer>_<source or domain>` | `[dev] pl_silver_erp`, `[dev] pl_gold_sales` |
+| Job | `job_<load or gold>_<source or domain>` | `[dev] job_load_erp`, `[dev] job_gold_sales` |
+| Job task | verb_layer | `ingest_bronze`, `transform_silver`, `refresh_gold`, `log_run` |
+| Schema | `bronze_<source>`, `silver_<source>`, `gold_<domain>`, `gold_core`, `ops` | `silver_erp` |
+| Gold object | `dim_…`, `fact_…`, `v_…` (plain view), aggregates by subject | `dim_customer` |
+| Event log table | `ops.event_log_<pipeline>` | `ops.event_log_pl_silver_erp` |
 
-`setup_poc` is the initialization job used by the setup command. `platinum_sales` contains ordinary views,
-so it needs no recurring refresh job. Source jobs also record completion in `bronze_operations.load_events`.
-Use the jobs as entry points; starting a pipeline directly bypasses those receipts.
+`tests/test_bundle.py` enforces the pipeline and job patterns.
 
-In this POC, source arrivals are immutable CSV files, for example:
+## What triggers what
 
-```text
-/Volumes/main/bronze_erp/landing/erp_orders/new-orders.csv
-/Volumes/main/bronze_crm/landing/crm_contacts/new-contacts.csv
-/Volumes/main/bronze_ads/landing/ads_campaigns/new-campaigns.csv
-```
+| Job | Trigger | Tasks |
+|---|---|---|
+| `job_load_erp`, `job_load_crm` | file arrival in the source's landing volume | `ingest_bronze` → `transform_silver` → `log_run` |
+| `job_load_ads` | schedule, daily 06:00 | same |
+| `job_gold_core` | table update on `silver_erp.customers`, `silver_erp.products`, `silver_crm.contacts` | `refresh_gold` → `log_run` |
+| `job_gold_sales` | table update on `silver_erp.orders`, `silver_erp.order_lines`, `gold_core.dim_*` | same |
+| `job_gold_marketing` | table update on `silver_ads.*`, `gold_sales.fact_order_line` | same |
 
-### Generate files locally
+A gold job only starts when a table its SQL reads has changed, so loading ads
+never refreshes sales. The trigger list must equal the tables the SQL reads;
+`tests/test_bundle.py` fails when they drift.
 
-Use a source ODCS contract to generate a CSV for each of its tables:
+## Monitoring
 
-```bash
-uv run python scripts/generate_data.py contracts/source/erp.odcs.yaml --rows 100 --batch trial1
-```
-
-This creates `generated/erp/erp_customers/TRIAL1.csv`, `generated/erp/erp_products/TRIAL1.csv`,
-`generated/erp/erp_orders/TRIAL1.csv` and `generated/erp/erp_order_lines/TRIAL1.csv`.
-`--rows` means rows **per table** and defaults to 10. Use `--table erp_orders` to generate only one table,
-or `--output /some/folder` to choose the output directory. No Databricks connection is needed.
-
-For matching CRM contacts and Ads campaigns, use the same batch and row count:
-
-```bash
-uv run python scripts/generate_data.py contracts/source/crm.odcs.yaml --rows 100 --batch trial1
-uv run python scripts/generate_data.py contracts/source/ads.odcs.yaml --rows 100 --batch trial1
-```
-
-Upload each CSV to the corresponding table folder, for example
-`generated/erp/erp_orders/TRIAL1.csv` → `/Volumes/main/bronze_erp/landing/erp_orders/TRIAL1.csv`.
-Upload all four ERP files before starting ERP ingestion. CRM and Ads can arrive later.
-The script only creates local files; it does not upload or run jobs.
-
-Each source object's ODCS `poc.synthetic_row` defines the generated values. `{batch}` and `{row}`
-are the only substitutions; columns and their order come from ODCS `properties`. Matching ID templates
-keep related rows linked across sources. Dates and other attributes are fixed examples, not random data;
-edit the templates to try other values. These templates are a POC extension, not a standard ODCS generation feature.
-They produce clean examples, separate from the optional demos' deliberately invalid records.
-
-Choose a new batch for another set of new entities. Omitting `--batch` generates a unique identifier,
-but separate invocations then won't share IDs. Existing local files are never overwritten. This generates
-new entities; it does not simulate updates or SCD2 changes to existing entities.
-
-After uploading files, run the corresponding job (or choose **Run now** in Jobs):
-
-```bash
-databricks bundle run ingest_erp --profile medallion-poc -t dev --var catalog=main
-```
-
-Repeat with `ingest_crm` or `ingest_ads` as those sources arrive. Observe `refresh_gold` and the Marketing
-refresh job, then query:
+Every pipeline publishes its event log to `ops.event_log_<pipeline>`. The last
+task of every job (`log_run`, runs even after a failure) condenses the latest
+update into two tables and prints the same facts as JSON log lines:
 
 ```sql
-SELECT order_line_id, completeness_status FROM main.gold_common.fact_attributed_sales;
-SELECT * FROM main.platinum_sales.sales_detail;
-SELECT * FROM main.platinum_marketing.fact_campaign_performance;
+-- what ran, did it work, how many rows
+SELECT logged_at, job_name, pipeline_name, table_name, status, rows_written, rows_dropped, duration_seconds, error_message
+FROM <catalog>.ops.run_log ORDER BY logged_at DESC;
+
+-- which contract rules are being broken
+SELECT logged_at, pipeline_name, table_name, expectation, rows_passed, rows_failed
+FROM <catalog>.ops.quality_log WHERE rows_failed > 0 ORDER BY logged_at DESC;
 ```
 
-## Where the transformations live
+## Run it
 
-Open these files rather than tracing registration helpers:
+Needs a Unity Catalog workspace with serverless pipelines and an existing catalog.
 
-| Question | Authoritative contract |
+```bash
+databricks bundle deploy -t dev --var catalog=<catalog>
+scripts/drop_files.sh <catalog> batch_1        # erp + crm start on file arrival
+databricks bundle run -t dev job_load_ads --var catalog=<catalog>   # ads is scheduled; run it once by hand
+```
+
+Then watch: the load jobs finish → `job_gold_core` starts by itself →
+`job_gold_sales` → `job_gold_marketing`. Drop `batch_2` to see updates,
+deduplication and the schema-drift warning (ads spend gains a `Currency` column).
+
+The sample files are dirty on purpose:
+
+| In the file | What happens |
 |---|---|
-| Which columns arrive from each source? | [ERP](contracts/source/erp.odcs.yaml), [CRM](contracts/source/crm.odcs.yaml), [Ads](contracts/source/ads.odcs.yaml) |
-| How is each field cleaned, cast or split? | [ERP Silver](contracts/silver/erp.odcs.yaml), [CRM Silver](contracts/silver/crm.odcs.yaml), [Ads Silver](contracts/silver/ads.odcs.yaml): `transformLogic` on each column |
-| How are facts and dimensions built? | [Commerce Gold](contracts/gold/commerce_model.odcs.yaml): complete SQL under each object's `poc.query` |
-| What do analysts query? | [Sales](contracts/platinum/sales_mart.odcs.yaml), [Marketing](contracts/platinum/marketing_mart.odcs.yaml): complete SQL under `poc.query` |
+| customer 1002 twice | newest `UPDATED_TS` wins in silver |
+| customer without `CUST_ID` | dropped (`customer_id_is_present`) |
+| `31.02.2024` as created date | NULL + warning `created_date_has_valid_type` |
+| country `AUT` | kept + warning `country_code_has_two_letters` |
+| order status `ON_HOLD` | kept + warning `order_status_is_allowed_value` |
+| quantity `abc` | NULL + warning `quantity_has_valid_type` |
+| `"  Ana Kovac "`, `ANA.KOVAC@Example.com`, `p-100` | trimmed / lower-cased / upper-cased |
 
-Gold and Platinum now contain whole readable SELECT statements, including their joins, instead of splitting
-SQL expressions across individual column definitions. Column names, types, grain and quality rules remain
-in ODCS. Query aliases must match the contract's columns. `{{ alias }}` refers to a declared preceding-layer
-input; `POC_KEY(...)` uses the shared namespaced key definition from the Gold contract.
+## Add things
 
-For the product-splitting example, find `product_family` in ERP Silver:
+- **A source**: write `contracts/<source>.odcs.yaml`, copy `resources/load_erp.yml`
+  and replace `erp`, add its three entries to `resources/schemas.yml`. No Python.
+- **A gold table**: add `src/gold/<domain>/<name>.sql`; if it reads a new
+  upstream table, add that table to the job's trigger list.
+- **A gold domain**: copy `resources/gold_sales.yml`, add the schema, add a folder of SQL.
 
-```yaml
-transformLogic: trim(try_element_at(split(src.product_hierarchy, '[|]', -1), 1))
+## Tests
+
+```bash
+uv run pytest
 ```
 
-`PHOTOBOOK|PREMIUM|A4|LANDSCAPE` becomes family, tier, format and orientation. Invalid records remain in
-Bronze and appear in `silver_erp.contract_quarantine`. Silver normalizes business IDs and retains the latest
-valid record per key. Gold reads only Silver; Platinum reads only Gold. No same-layer table dependencies.
-After editing contracts, rerun the setup command to deploy definitions, refresh outputs and publish views.
+Checks every contract against the official ODCS v3.2.0 JSON schema, runs the
+silver cleaning on the sample files with local Spark, and checks naming and
+gold triggers.
 
-The official ODCS Python library loads the YAML. `poc.query` and the other `poc` settings are this repository's
-execution extension, explained in [the contract reference](docs/contract-execution.md).
+## Known limits of this POC
 
-## Follow one order, then explore optional examples
-
-The [walkthrough](docs/walkthrough.md) follows order line `OL100` from ERP-only data to CRM and Ads enrichment.
-It explains which job runs and what changes at each layer. The [optional demos](docs/demos.md) include
-staged arrivals, UNKNOWN/late dimensions, SCD2 and the daily completion gate. They are excluded by default.
-
-## Practical limits
-
-- Automatic refresh is eventual. A 60-second quiet period / 120-second minimum trigger interval batches
-  changes; it does not certify that every source completed a business day. The optional daily gate uses receipts.
-- MVs store results, but their refresh may recompute data. History and quality windows need measurement at scale.
-- UNKNOWN is only for a missing dimension ID. A present but late ID keeps its deterministic key and matches later.
-- Gold facts keep entity keys. Platinum resolves customer history by event time in `[valid_from, valid_to)`.
-- Local Spark tests cannot prove Databricks trigger delivery, Auto Loader behavior or live incremental refresh.
-- Use distinct catalogs for distinct environments; `dev` and `prod` do not automatically change the catalog.
-
-For development checks: `uv sync --locked --extra dev`, then `uv run python scripts/validate_contracts.py`,
-`uv run pytest`, `uv run ruff check .`, and `uv run python scripts/generate_bundle_resources.py --check`.
-The last check expects the default resource set. Regenerate without flags after local demo deployments
-before committing generated YAML. See [the migration notes](docs/guide-alignment.md) for older deployments.
+- The dev target is not in bundle `development` mode (that would pause the
+  triggers), so two people deploying `dev` to one workspace share the resources.
+- Without `sequenceBy`, rows with the same key inside one file have no defined winner.
+- Dropped rows are counted, not quarantined.
+- A table-update trigger accepts a limited number of tables; a very wide domain
+  would need to trigger on fewer, representative tables.

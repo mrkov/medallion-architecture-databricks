@@ -1,0 +1,53 @@
+# Gold "marketing": every .sql file in src/gold/marketing is one table or view in gold_marketing.
+resources:
+  pipelines:
+    pl_gold_marketing:
+      name: "[${bundle.target}] pl_gold_marketing"
+      catalog: ${var.catalog}
+      schema: ${resources.schemas.gold_marketing.name}
+      serverless: true
+      root_path: ../src/gold/marketing
+      libraries:
+        - glob: { include: ../src/gold/marketing/*.sql }
+      event_log: { catalog: "${var.catalog}", schema: "${resources.schemas.ops.name}", name: event_log_pl_gold_marketing }
+      tags: { layer: gold, domain: marketing }
+
+  jobs:
+    job_gold_marketing:
+      name: "[${bundle.target}] job_gold_marketing"
+      description: Refresh gold_marketing, only when one of its upstream tables has changed.
+      # Keep this list equal to the upstream tables the SQL files read
+      # (tests/test_gold_triggers.py fails if they drift apart).
+      trigger:
+        pause_status: UNPAUSED
+        table_update:
+          condition: ANY_UPDATED
+          table_names:
+            - ${var.catalog}.silver_ads.campaigns
+            - ${var.catalog}.silver_ads.spend
+            - ${var.catalog}.gold_sales.fact_order_line
+          wait_after_last_change_seconds: 60        # let a load that updates several tables finish
+          min_time_between_triggers_seconds: 120
+      max_concurrent_runs: 1
+      queue: { enabled: true }
+      tags: { layer: gold, domain: marketing }
+      tasks:
+        - task_key: refresh_gold
+          pipeline_task: { pipeline_id: "${resources.pipelines.pl_gold_marketing.id}" }
+
+        - task_key: log_run
+          depends_on: [{ task_key: refresh_gold }]
+          run_if: ALL_DONE            # log failures too
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/jobs/log_run.py
+            parameters:
+              - --src-path=${workspace.file_path}/src
+              - --catalog=${var.catalog}
+              - --job-name=job_gold_marketing
+              - --job-run-id={{job.run_id}}
+              - --pipelines
+              - pl_gold_marketing
+      environments:
+        - environment_key: default
+          spec: { environment_version: "2" }

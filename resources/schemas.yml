@@ -1,0 +1,26 @@
+# Schemas and landing volumes.
+#
+#   landing          one volume per source - drop files here
+#   bronze_<source>  raw, append-only
+#   silver_<source>  cleaned, typed, deduplicated
+#   gold_core        dimensions shared by every domain
+#   gold_<domain>    facts, aggregates and views of one business domain
+#   ops              event logs, run log, quality log
+resources:
+  schemas:
+    landing:        { catalog_name: "${var.catalog}", name: landing,        comment: "Landing volumes, one per source." }
+    bronze_erp:     { catalog_name: "${var.catalog}", name: bronze_erp,     comment: "Raw ERP files as landed." }
+    bronze_crm:     { catalog_name: "${var.catalog}", name: bronze_crm,     comment: "Raw CRM files as landed." }
+    bronze_ads:     { catalog_name: "${var.catalog}", name: bronze_ads,     comment: "Raw ads files as landed." }
+    silver_erp:     { catalog_name: "${var.catalog}", name: silver_erp,     comment: "Cleaned ERP tables. Contract: contracts/erp.odcs.yaml" }
+    silver_crm:     { catalog_name: "${var.catalog}", name: silver_crm,     comment: "Cleaned CRM tables. Contract: contracts/crm.odcs.yaml" }
+    silver_ads:     { catalog_name: "${var.catalog}", name: silver_ads,     comment: "Cleaned ads tables. Contract: contracts/ads.odcs.yaml" }
+    gold_core:      { catalog_name: "${var.catalog}", name: gold_core,      comment: "Dimensions shared across domains. SQL: src/gold/core" }
+    gold_sales:     { catalog_name: "${var.catalog}", name: gold_sales,     comment: "Sales domain. SQL: src/gold/sales" }
+    gold_marketing: { catalog_name: "${var.catalog}", name: gold_marketing, comment: "Marketing domain. SQL: src/gold/marketing" }
+    ops:            { catalog_name: "${var.catalog}", name: ops,            comment: "Pipeline event logs, run log and quality log." }
+
+  volumes:
+    landing_erp: { catalog_name: "${var.catalog}", schema_name: "${resources.schemas.landing.name}", name: erp, volume_type: MANAGED }
+    landing_crm: { catalog_name: "${var.catalog}", schema_name: "${resources.schemas.landing.name}", name: crm, volume_type: MANAGED }
+    landing_ads: { catalog_name: "${var.catalog}", schema_name: "${resources.schemas.landing.name}", name: ads, volume_type: MANAGED }
