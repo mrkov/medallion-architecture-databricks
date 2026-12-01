@@ -1,0 +1,70 @@
+# Source "erp": landing files -> bronze_erp -> silver_erp
+# Everything is driven by contracts/erp.odcs.yaml. To add a source, copy this
+# file, replace "erp", and write the contract.
+resources:
+  pipelines:
+    ingest_bronze_erp:
+      name: "[${bundle.target}] ingest_bronze_erp"
+      catalog: ${var.catalog}
+      schema: ${resources.schemas.bronze_erp.name}
+      serverless: true
+      root_path: ../src
+      libraries:
+        - glob: { include: ../src/pipelines/bronze.py }
+      configuration: &contract
+        lakehouse.source: erp
+        lakehouse.catalog: ${var.catalog}
+        lakehouse.contracts_path: ${workspace.file_path}/contracts
+      event_log: { catalog: "${var.catalog}", schema: "${resources.schemas.ops.name}", name: event_log_ingest_bronze_erp }
+      tags: { layer: bronze, source: erp }
+
+    pl_silver_erp:
+      name: "[${bundle.target}] pl_silver_erp"
+      catalog: ${var.catalog}
+      schema: ${resources.schemas.silver_erp.name}
+      serverless: true
+      root_path: ../src
+      libraries:
+        - glob: { include: ../src/pipelines/silver.py }
+      configuration: *contract
+      event_log: { catalog: "${var.catalog}", schema: "${resources.schemas.ops.name}", name: event_log_pl_silver_erp }
+      tags: { layer: silver, source: erp }
+
+  jobs:
+    job_load_erp:
+      name: "[${bundle.target}] job_load_erp"
+      description: Load erp from landing to silver, as described by contracts/erp.odcs.yaml.
+      # Event driven: starts when new files land in the erp volume.
+      trigger:
+        pause_status: UNPAUSED
+        file_arrival:
+          url: /Volumes/${var.catalog}/${resources.schemas.landing.name}/${resources.volumes.landing_erp.name}/
+          wait_after_last_change_seconds: 60   # let a multi-file drop finish first
+      max_concurrent_runs: 1
+      queue: { enabled: true }
+      tags: { layer: bronze-silver, source: erp }
+      tasks:
+        - task_key: ingest_bronze
+          pipeline_task: { pipeline_id: "${resources.pipelines.ingest_bronze_erp.id}" }
+
+        - task_key: transform_silver
+          depends_on: [{ task_key: ingest_bronze }]
+          pipeline_task: { pipeline_id: "${resources.pipelines.pl_silver_erp.id}" }
+
+        - task_key: log_run
+          depends_on: [{ task_key: ingest_bronze }, { task_key: transform_silver }]
+          run_if: ALL_DONE            # log failures too
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/jobs/log_run.py
+            parameters:
+              - --src-path=${workspace.file_path}/src
+              - --catalog=${var.catalog}
+              - --job-name=job_load_erp
+              - --job-run-id={{job.run_id}}
+              - --pipelines
+              - ingest_bronze_erp
+              - pl_silver_erp
+      environments:
+        - environment_key: default
+          spec: { environment_version: "2" }

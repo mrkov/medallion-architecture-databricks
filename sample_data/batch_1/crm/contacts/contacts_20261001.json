@@ -1,0 +1,4 @@
+{"contactId":"C-1","erpCustomerId":"1001","email":"Ana.Kovac@example.com","segment":"Premium","marketingConsent":"yes","modifiedAt":"2026-10-01T10:00:00Z"}
+{"contactId":"C-2","erpCustomerId":"1002","email":"marko.ilic@example.com","segment":"Standard","marketingConsent":"no","modifiedAt":"2026-10-01T10:00:00Z"}
+{"contactId":"C-3","erpCustomerId":"1003","email":"greta.braun@example.com","segment":"Standard","marketingConsent":"true","modifiedAt":"2026-10-01T10:00:00Z"}
+{"contactId":"C-3","erpCustomerId":"1003","email":"greta.braun@example.com","segment":"Premium","marketingConsent":"true","modifiedAt":"2026-10-01T12:00:00Z"}

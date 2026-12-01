@@ -1,0 +1,8 @@
+CUST_ID;CUST_NAME;EMAIL;COUNTRY_CD;CREATED_DT;UPDATED_TS
+1001;  Ana Kovac ;ANA.KOVAC@Example.com;rs;15.01.2024;2026-10-01T08:00:00Z
+1002;Marko Ilic;marko.ilic@example.com;RS;03.02.2024;2026-10-01T08:00:00Z
+1002;Marko Ilić;marko.ilic@example.com;RS;03.02.2024;2026-10-01T09:30:00Z
+1003;Greta Braun;greta.braun@example.com;DE;31.02.2024;2026-10-01T08:00:00Z
+;Missing Id;missing.id@example.com;DE;01.03.2024;2026-10-01T08:00:00Z
+1004;Luca Rossi;;IT;10.03.2024;2026-10-01T08:00:00Z
+1005;Emma Novak;emma.novak@example.com;AUT;22.04.2024;2026-10-01T08:00:00Z

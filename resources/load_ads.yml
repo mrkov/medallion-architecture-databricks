@@ -1,0 +1,69 @@
+# Source "ads": landing files -> bronze_ads -> silver_ads
+# Everything is driven by contracts/ads.odcs.yaml. To add a source, copy this
+# file, replace "ads", and write the contract.
+resources:
+  pipelines:
+    ingest_bronze_ads:
+      name: "[${bundle.target}] ingest_bronze_ads"
+      catalog: ${var.catalog}
+      schema: ${resources.schemas.bronze_ads.name}
+      serverless: true
+      root_path: ../src
+      libraries:
+        - glob: { include: ../src/pipelines/bronze.py }
+      configuration: &contract
+        lakehouse.source: ads
+        lakehouse.catalog: ${var.catalog}
+        lakehouse.contracts_path: ${workspace.file_path}/contracts
+      event_log: { catalog: "${var.catalog}", schema: "${resources.schemas.ops.name}", name: event_log_ingest_bronze_ads }
+      tags: { layer: bronze, source: ads }
+
+    pl_silver_ads:
+      name: "[${bundle.target}] pl_silver_ads"
+      catalog: ${var.catalog}
+      schema: ${resources.schemas.silver_ads.name}
+      serverless: true
+      root_path: ../src
+      libraries:
+        - glob: { include: ../src/pipelines/silver.py }
+      configuration: *contract
+      event_log: { catalog: "${var.catalog}", schema: "${resources.schemas.ops.name}", name: event_log_pl_silver_ads }
+      tags: { layer: silver, source: ads }
+
+  jobs:
+    job_load_ads:
+      name: "[${bundle.target}] job_load_ads"
+      description: Load ads from landing to silver, as described by contracts/ads.odcs.yaml.
+      # Scheduled: the ads platform export is pulled every morning.
+      schedule:
+        quartz_cron_expression: "0 0 6 * * ?"
+        timezone_id: Europe/Belgrade
+        pause_status: UNPAUSED
+      max_concurrent_runs: 1
+      queue: { enabled: true }
+      tags: { layer: bronze-silver, source: ads }
+      tasks:
+        - task_key: ingest_bronze
+          pipeline_task: { pipeline_id: "${resources.pipelines.ingest_bronze_ads.id}" }
+
+        - task_key: transform_silver
+          depends_on: [{ task_key: ingest_bronze }]
+          pipeline_task: { pipeline_id: "${resources.pipelines.pl_silver_ads.id}" }
+
+        - task_key: log_run
+          depends_on: [{ task_key: ingest_bronze }, { task_key: transform_silver }]
+          run_if: ALL_DONE            # log failures too
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/jobs/log_run.py
+            parameters:
+              - --src-path=${workspace.file_path}/src
+              - --catalog=${var.catalog}
+              - --job-name=job_load_ads
+              - --job-run-id={{job.run_id}}
+              - --pipelines
+              - ingest_bronze_ads
+              - pl_silver_ads
+      environments:
+        - environment_key: default
+          spec: { environment_version: "2" }

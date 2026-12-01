@@ -1,41 +1,34 @@
+# Lakehouse POC - Databricks Asset Bundle.
+#
+#   databricks bundle deploy -t dev --var catalog=<an existing catalog>
+#
+# Naming convention (the part after the [target] tag):
+#   ingest_bronze_<source>   ingestion pipeline       landing files  -> bronze_<source>
+#   pl_silver_<source>       transformation pipeline  bronze_<source> -> silver_<source>
+#   pl_gold_<domain>         transformation pipeline  silver/gold     -> gold_<domain>
+#   job_load_<source>        job: ingest -> silver -> log   (file arrival or schedule)
+#   job_gold_<domain>        job: gold -> log               (runs when upstream tables change)
 bundle:
-  name: medallion-architecture-poc-v2
+  name: lakehouse-poc
 
 include:
   - resources/*.yml
 
 variables:
   catalog:
-    description: Unity Catalog catalog used by the POC.
-    default: main
-  volume_name:
-    description: Unity Catalog volume used for arriving source files.
-    default: landing
-  pipeline_channel:
-    description: Lakeflow Declarative Pipelines runtime channel.
-    default: CURRENT
-  gold_trigger_status:
-    description: UNPAUSED for automatic refresh; pause when rerunning setup. Bootstrap omits the trigger entirely.
-    default: UNPAUSED
-  platinum_trigger_status:
-    description: Pause during setup; otherwise Gold changes refresh department aggregates.
-    default: UNPAUSED
-  informational_keys:
-    description: Publish informational primary keys in materialized-view schema definitions.
-    default: "true"
-
-sync:
-  include:
-    - contracts/**/*.yaml
-    - src/**/*.py
-    - resources/*.yml
-    - tests/**/*.py
-    - demo/**/*.yaml
+    description: Existing Unity Catalog catalog that holds every schema of this lakehouse.
 
 targets:
   dev:
-    # Use default bundle behavior so the POC's automatic Gold trigger can run.
     default: true
+    # No `mode: development` on purpose: it would pause every trigger and prefix
+    # schema names, and the triggers are the point of this POC.
+    variables:
+      catalog: lakehouse_dev
+
   prod:
     mode: production
-
+    workspace:
+      root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      catalog: lakehouse_prod

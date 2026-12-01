@@ -1,0 +1,260 @@
+# ODCS v3.2.0 contract for the ERP source.
+#
+# One contract per source system. Each `schema` entry is one silver table and
+# says: where its files land, which source column feeds each silver column,
+# the silver type, and the quality rules. Bronze + silver are built from this.
+#
+#   landing files            -> bronze_erp.<table>   (raw strings, append-only)
+#   bronze_erp.<table>       -> silver_erp.<table>   (renamed, typed, deduplicated)
+apiVersion: v3.2.0
+kind: DataContract
+id: lakehouse-erp
+name: erp
+version: 1.0.0
+status: active
+domain: sales
+description:
+  purpose: Customers, products and orders exported nightly from the ERP system.
+  usage: Cleansed, typed and deduplicated ERP entities in silver_erp. No business rules applied.
+  limitations: Files are full or delta exports; the newest row per key wins.
+
+servers:
+  - server: dev
+    type: databricks
+    environment: dev
+    catalog: lakehouse_dev
+    schema: silver_erp
+  - server: prod
+    type: databricks
+    environment: prod
+    catalog: lakehouse_prod
+    schema: silver_erp
+
+schema:
+  # --------------------------------------------------------------- customers
+  - name: customers
+    physicalName: customers
+    physicalType: table
+    description: One row per ERP customer (latest version).
+    customProperties:
+      - property: landing            # where files arrive, relative to /Volumes/<catalog>/landing/erp/
+        value: { path: customers, format: csv, options: { header: "true", sep: ";" } }
+      - property: sequenceBy         # newest row per primary key wins
+        value: updated_at
+    properties:
+      - name: customer_id
+        description: ERP customer number.
+        logicalType: integer
+        physicalType: bigint
+        primaryKey: true
+        primaryKeyPosition: 1
+        required: true
+        transformSourceObjects: [CUST_ID]
+      - name: customer_name
+        description: Full name as entered in the ERP.
+        logicalType: string
+        physicalType: string
+        required: true
+        transformSourceObjects: [CUST_NAME]
+      - name: email
+        description: Contact e-mail, lower-cased.
+        logicalType: string
+        physicalType: string
+        classification: confidential
+        transformSourceObjects: [EMAIL]
+        transformLogic: lower(trim(EMAIL))
+      - name: country_code
+        description: ISO 3166-1 alpha-2 country code, upper-cased.
+        logicalType: string
+        physicalType: string
+        transformSourceObjects: [COUNTRY_CD]
+        transformLogic: upper(trim(COUNTRY_CD))
+        quality:
+          - name: country_code_has_two_letters
+            description: Country codes must be exactly two letters.
+            type: custom
+            engine: lakeflow
+            implementation: country_code IS NULL OR country_code RLIKE '^[A-Z]{2}$'
+            dimension: conformity
+            severity: warning
+      - name: created_date
+        description: Date the customer was created in the ERP.
+        logicalType: date
+        logicalTypeOptions: { format: dd.MM.yyyy }
+        physicalType: date
+        transformSourceObjects: [CREATED_DT]
+      - name: updated_at
+        description: Last modification timestamp in the ERP.
+        logicalType: timestamp
+        physicalType: timestamp
+        required: true
+        transformSourceObjects: [UPDATED_TS]
+
+  # ---------------------------------------------------------------- products
+  - name: products
+    physicalName: products
+    physicalType: table
+    description: One row per ERP product (latest version).
+    customProperties:
+      - property: landing
+        value: { path: products, format: csv, options: { header: "true", sep: ";" } }
+      - property: sequenceBy
+        value: updated_at
+    properties:
+      - name: product_id
+        description: ERP article number.
+        logicalType: string
+        physicalType: string
+        primaryKey: true
+        primaryKeyPosition: 1
+        required: true
+        transformSourceObjects: [PROD_ID]
+        transformLogic: upper(trim(PROD_ID))
+      - name: product_name
+        description: Product display name.
+        logicalType: string
+        physicalType: string
+        required: true
+        transformSourceObjects: [PROD_NAME]
+      - name: category
+        description: Product category as maintained in the ERP.
+        logicalType: string
+        physicalType: string
+        transformSourceObjects: [CATEGORY]
+      - name: list_price
+        description: List price in EUR.
+        logicalType: number
+        physicalType: decimal(12,2)
+        transformSourceObjects: [LIST_PRICE]
+        quality:
+          - name: list_price_not_negative
+            type: custom
+            engine: lakeflow
+            implementation: list_price IS NULL OR list_price >= 0
+            dimension: accuracy
+            severity: warning
+      - name: updated_at
+        description: Last modification timestamp in the ERP.
+        logicalType: timestamp
+        physicalType: timestamp
+        required: true
+        transformSourceObjects: [UPDATED_TS]
+
+  # ------------------------------------------------------------------ orders
+  - name: orders
+    physicalName: orders
+    physicalType: table
+    description: One row per sales order header (latest version).
+    customProperties:
+      - property: landing
+        value: { path: orders, format: csv, options: { header: "true", sep: ";" } }
+      - property: sequenceBy
+        value: updated_at
+    properties:
+      - name: order_id
+        description: ERP order number.
+        logicalType: integer
+        physicalType: bigint
+        primaryKey: true
+        primaryKeyPosition: 1
+        required: true
+        transformSourceObjects: [ORDER_ID]
+      - name: customer_id
+        description: Customer who placed the order.
+        logicalType: integer
+        physicalType: bigint
+        required: true
+        transformSourceObjects: [CUST_ID]
+      - name: order_date
+        description: Date the order was placed.
+        logicalType: date
+        logicalTypeOptions: { format: dd.MM.yyyy }
+        physicalType: date
+        required: true
+        transformSourceObjects: [ORDER_DT]
+      - name: order_status
+        description: Order lifecycle status, upper-cased.
+        logicalType: string
+        physicalType: string
+        transformSourceObjects: [STATUS]
+        transformLogic: upper(trim(STATUS))
+        enum:                       # ODCS v3.2.0 allowed values -> warn-only expectation
+          - value: NEW
+          - value: PAID
+          - value: SHIPPED
+          - value: CANCELLED
+      - name: campaign_code
+        description: Marketing campaign the order is attributed to, if any.
+        logicalType: string
+        physicalType: string
+        transformSourceObjects: [CAMPAIGN_CD]
+        transformLogic: upper(trim(CAMPAIGN_CD))
+      - name: updated_at
+        description: Last modification timestamp in the ERP.
+        logicalType: timestamp
+        physicalType: timestamp
+        required: true
+        transformSourceObjects: [UPDATED_TS]
+
+  # ------------------------------------------------------------- order_lines
+  - name: order_lines
+    physicalName: order_lines
+    physicalType: table
+    description: One row per sales order line (latest version).
+    customProperties:
+      - property: landing
+        value: { path: order_lines, format: csv, options: { header: "true", sep: ";" } }
+      - property: sequenceBy
+        value: updated_at
+    properties:
+      - name: order_id
+        description: ERP order number.
+        logicalType: integer
+        physicalType: bigint
+        primaryKey: true
+        primaryKeyPosition: 1
+        required: true
+        transformSourceObjects: [ORDER_ID]
+      - name: line_number
+        description: Line position within the order.
+        logicalType: integer
+        physicalType: int
+        primaryKey: true
+        primaryKeyPosition: 2
+        required: true
+        transformSourceObjects: [LINE_NO]
+      - name: product_id
+        description: Ordered product.
+        logicalType: string
+        physicalType: string
+        required: true
+        transformSourceObjects: [PROD_ID]
+        transformLogic: upper(trim(PROD_ID))
+      - name: quantity
+        description: Ordered quantity.
+        logicalType: integer
+        physicalType: int
+        transformSourceObjects: [QTY]
+        quality:
+          - name: quantity_is_positive
+            type: custom
+            engine: lakeflow
+            implementation: quantity > 0
+            dimension: accuracy
+            severity: warning
+      - name: unit_price
+        description: Price per unit in EUR before discount.
+        logicalType: number
+        physicalType: decimal(12,2)
+        transformSourceObjects: [UNIT_PRICE]
+      - name: discount_percent
+        description: Line discount in percent (0-100).
+        logicalType: number
+        physicalType: decimal(5,2)
+        transformSourceObjects: [DISCOUNT_PCT]
+      - name: updated_at
+        description: Last modification timestamp in the ERP.
+        logicalType: timestamp
+        physicalType: timestamp
+        required: true
+        transformSourceObjects: [UPDATED_TS]
